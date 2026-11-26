@@ -1,0 +1,108 @@
+{
+  "id": "com_oparada_MusicAssistant",
+  "name": "Music Assistant",
+  "version": "1.0.0",
+  "author": "oparada1988",
+  "license": "MIT",
+  "runtime": "ballista",
+  "min_ballista_version": "0.1.0",
+  "repository": "https://github.com/oparada1988/MASS",
+  "entrypoint": {
+    "linux-x86_64": "bin/linux-x86_64/ballista-mass",
+    "linux-aarch64": "bin/linux-aarch64/ballista-mass"
+  },
+  "icon": "assets/icon.png",
+  "thumbnail": "assets/thumbnail.png",
+  "short_description": "Connect to your Music Assistant server and control playlists, playback, and volume at the press of a button.",
+  "description": "Connect directly to your Music Assistant (v2+) server natively in Rust to manage your playlists, favorite music, and players with real-time WebSocket updates.\n\nLaunch playlists with live cover artwork, control playback and volume from LCD keys or Stream Deck + dials, and access all your connected music providers effortlessly.",
+  "tags": [
+    "Music",
+    "Audio",
+    "Smart Home",
+    "Native Rust"
+  ],
+  "surfaces": [
+    "keys",
+    "dials",
+    "touchscreen"
+  ],
+  "actions": [
+    {
+      "id": "com_oparada_MusicAssistant::NowPlayingAction",
+      "name": "Now Playing & Volume",
+      "description": "Live album art, track info, volume dial & touchscreen skip zones",
+      "icon": "assets/now_playing.png",
+      "surfaces": ["keys", "dials", "touchscreen"]
+    },
+    {
+      "id": "com_oparada_MusicAssistant::VolumeAction",
+      "name": "Volume / Mute",
+      "description": "Rotate to adjust player volume and press to toggle mute",
+      "icon": "assets/volume.png",
+      "surfaces": ["keys", "dials"]
+    },
+    {
+      "id": "com_oparada_MusicAssistant::VolumeUpAction",
+      "name": "Volume Up",
+      "description": "Increase target player volume by a configurable step",
+      "icon": "assets/volume_up.png",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "com_oparada_MusicAssistant::VolumeDownAction",
+      "name": "Volume Down",
+      "description": "Decrease target player volume by a configurable step",
+      "icon": "assets/volume_down.png",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "com_oparada_MusicAssistant::PlayPauseAction",
+      "name": "Play / Pause",
+      "description": "Live state-aware play/pause toggle with optional dial volume",
+      "icon": "assets/play_pause.png",
+      "surfaces": ["keys", "dials"]
+    },
+    {
+      "id": "com_oparada_MusicAssistant::PlayAction",
+      "name": "Play",
+      "description": "Resume playback on the selected player",
+      "icon": "assets/play.png",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "com_oparada_MusicAssistant::PauseAction",
+      "name": "Pause",
+      "description": "Pause active playback on the selected player",
+      "icon": "assets/pause.png",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "com_oparada_MusicAssistant::StopAction",
+      "name": "Stop",
+      "description": "Stop active playback on the selected player",
+      "icon": "assets/stop.png",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "com_oparada_MusicAssistant::NextTrackAction",
+      "name": "Next Track",
+      "description": "Skip to the next track in the player queue",
+      "icon": "assets/next.png",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "com_oparada_MusicAssistant::PreviousTrackAction",
+      "name": "Previous Track",
+      "description": "Return to the previous track in the player queue",
+      "icon": "assets/prev.png",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "com_oparada_MusicAssistant::PlaylistAction",
+      "name": "Play Playlist",
+      "description": "Launch a Music Assistant playlist with live cover artwork on the key",
+      "icon": "assets/playlist.png",
+      "surfaces": ["keys"]
+    }
+  ]
+}

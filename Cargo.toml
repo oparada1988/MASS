@@ -1,0 +1,30 @@
+[package]
+name = "ballista-mass"
+version = "1.0.0"
+edition = "2024"
+description = "Native Ballista Rust plugin for Music Assistant (v2+) playback, live artwork, playlists, and Stream Deck + dial cards"
+authors = ["oparada1988"]
+license = "MIT"
+repository = "https://github.com/oparada1988/MASS"
+
+[[bin]]
+name = "ballista-mass"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+ab_glyph = "0.2"
+sha2 = "0.10"
+uuid = { version = "1.12", features = ["v4"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

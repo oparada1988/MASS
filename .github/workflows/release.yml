@@ -1,0 +1,44 @@
+name: Build & Release Native Ballista Plugin
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Ballista plugin zip
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            VERSION="$(python3 -c "import json; print(json.load(open('manifest.json'))['version'])")"
+          fi
+          mkdir -p pkg/com_oparada_MusicAssistant/bin/linux-x86_64 pkg/com_oparada_MusicAssistant/assets
+          cp manifest.json LICENSE README.md pkg/com_oparada_MusicAssistant/
+          cp target/release/ballista-mass pkg/com_oparada_MusicAssistant/bin/linux-x86_64/ballista-mass
+          chmod +x pkg/com_oparada_MusicAssistant/bin/linux-x86_64/ballista-mass
+          if compgen -G "assets/*.png" > /dev/null || compgen -G "assets/*.svg" > /dev/null; then
+            cp assets/*.png assets/*.svg pkg/com_oparada_MusicAssistant/assets/ 2>/dev/null || true
+          fi
+          (cd pkg && zip -r "../MASS-v${VERSION}.zip" com_oparada_MusicAssistant)
+
+      - name: Upload Release Asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: MASS-*.zip
