@@ -33,4 +33,4 @@ Compiles the optimized release binary to `bin/linux-x86_64/ballista-mass` and cr
 
 ## License
 
-MIT License. Copyright (c) 2026 oparada1988.
+GNU General Public License v3.0 or later (`GPL-3.0-or-later`). Copyright (c) 2026 oparada1988.

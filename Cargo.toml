@@ -4,7 +4,7 @@ version = "1.0.0"
 edition = "2024"
 description = "Native Ballista Rust plugin for Music Assistant (v2+) playback, live artwork, playlists, and Stream Deck + dial cards"
 authors = ["oparada1988"]
-license = "MIT"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/oparada1988/MASS"
 
 [[bin]]
