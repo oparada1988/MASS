@@ -31,77 +31,77 @@
       "id": "com_oparada_MusicAssistant::NowPlayingAction",
       "name": "Now Playing & Volume",
       "description": "Live album art, track info, volume dial & touchscreen skip zones",
-      "icon": "assets/now_playing.png",
+      "icon": "multimedia-player-symbolic",
       "surfaces": ["keys", "dials", "touchscreen"]
     },
     {
       "id": "com_oparada_MusicAssistant::VolumeAction",
       "name": "Volume / Mute",
       "description": "Rotate to adjust player volume and press to toggle mute",
-      "icon": "assets/volume.png",
+      "icon": "audio-speakers-symbolic",
       "surfaces": ["keys", "dials"]
     },
     {
       "id": "com_oparada_MusicAssistant::VolumeUpAction",
       "name": "Volume Up",
       "description": "Increase target player volume by a configurable step",
-      "icon": "assets/volume_up.png",
+      "icon": "audio-volume-high-symbolic",
       "surfaces": ["keys"]
     },
     {
       "id": "com_oparada_MusicAssistant::VolumeDownAction",
       "name": "Volume Down",
       "description": "Decrease target player volume by a configurable step",
-      "icon": "assets/volume_down.png",
+      "icon": "audio-volume-low-symbolic",
       "surfaces": ["keys"]
     },
     {
       "id": "com_oparada_MusicAssistant::PlayPauseAction",
       "name": "Play / Pause",
       "description": "Live state-aware play/pause toggle with optional dial volume",
-      "icon": "assets/play_pause.png",
+      "icon": "assets/play-pause-symbolic.svg",
       "surfaces": ["keys", "dials"]
     },
     {
       "id": "com_oparada_MusicAssistant::PlayAction",
       "name": "Play",
       "description": "Resume playback on the selected player",
-      "icon": "assets/play.png",
+      "icon": "media-playback-start-symbolic",
       "surfaces": ["keys"]
     },
     {
       "id": "com_oparada_MusicAssistant::PauseAction",
       "name": "Pause",
       "description": "Pause active playback on the selected player",
-      "icon": "assets/pause.png",
+      "icon": "media-playback-pause-symbolic",
       "surfaces": ["keys"]
     },
     {
       "id": "com_oparada_MusicAssistant::StopAction",
       "name": "Stop",
       "description": "Stop active playback on the selected player",
-      "icon": "assets/stop.png",
+      "icon": "media-playback-stop-symbolic",
       "surfaces": ["keys"]
     },
     {
       "id": "com_oparada_MusicAssistant::NextTrackAction",
       "name": "Next Track",
       "description": "Skip to the next track in the player queue",
-      "icon": "assets/next.png",
+      "icon": "media-skip-forward-symbolic",
       "surfaces": ["keys"]
     },
     {
       "id": "com_oparada_MusicAssistant::PreviousTrackAction",
       "name": "Previous Track",
       "description": "Return to the previous track in the player queue",
-      "icon": "assets/prev.png",
+      "icon": "media-skip-backward-symbolic",
       "surfaces": ["keys"]
     },
     {
       "id": "com_oparada_MusicAssistant::PlaylistAction",
       "name": "Play Playlist",
       "description": "Launch a Music Assistant playlist with live cover artwork on the key",
-      "icon": "assets/playlist.png",
+      "icon": "view-list-symbolic",
       "surfaces": ["keys"]
     }
   ]

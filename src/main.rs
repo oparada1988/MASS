@@ -61,41 +61,35 @@ impl PluginState {
     }
 
     fn build_action_metas(&self) -> Vec<BridgeActionMeta> {
-        let icon_or = |file: &str, sym: &str| -> (String, String) {
-            if let Some(p) = self.resolve_asset(file) {
-                (p, String::new())
-            } else {
-                (String::new(), sym.to_string())
-            }
-        };
+        // Ballista Plugin Standard: use crisp monochrome symbolic icons in the Actions sidebar
+        // (Freedesktop `-symbolic` names or custom `*-symbolic.svg` files). Full-color assets in
+        // `assets/*.png` are reserved for the physical Stream Deck LCD keys and Store branding.
+        let play_pause_svg = self.resolve_asset("play-pause-symbolic.svg").unwrap_or_default();
 
         let specs = [
-            ("NowPlayingAction", "Now Playing & Volume", "now_playing.png", "audio-x-generic-symbolic", true, true, true),
-            ("VolumeAction", "Volume / Mute", "volume.png", "audio-volume-high-symbolic", true, true, false),
-            ("VolumeUpAction", "Volume Up", "volume_up.png", "audio-volume-high-symbolic", true, false, false),
-            ("VolumeDownAction", "Volume Down", "volume_down.png", "audio-volume-low-symbolic", true, false, false),
-            ("PlayPauseAction", "Play / Pause", "play_pause.png", "media-playback-start-symbolic", true, true, false),
-            ("PlayAction", "Play", "play.png", "media-playback-start-symbolic", true, false, false),
-            ("PauseAction", "Pause", "pause.png", "media-playback-pause-symbolic", true, false, false),
-            ("StopAction", "Stop", "stop.png", "media-playback-stop-symbolic", true, false, false),
-            ("NextTrackAction", "Next Track", "next.png", "media-skip-forward-symbolic", true, false, false),
-            ("PreviousTrackAction", "Previous Track", "prev.png", "media-skip-backward-symbolic", true, false, false),
-            ("PlaylistAction", "Play Playlist", "playlist.png", "view-list-symbolic", true, false, false),
+            ("NowPlayingAction", "Now Playing & Volume", "", "multimedia-player-symbolic", true, true, true),
+            ("VolumeAction", "Volume / Mute", "", "audio-speakers-symbolic", true, true, false),
+            ("VolumeUpAction", "Volume Up", "", "audio-volume-high-symbolic", true, false, false),
+            ("VolumeDownAction", "Volume Down", "", "audio-volume-low-symbolic", true, false, false),
+            ("PlayPauseAction", "Play / Pause", play_pause_svg.as_str(), "media-playback-start-symbolic", true, true, false),
+            ("PlayAction", "Play", "", "media-playback-start-symbolic", true, false, false),
+            ("PauseAction", "Pause", "", "media-playback-pause-symbolic", true, false, false),
+            ("StopAction", "Stop", "", "media-playback-stop-symbolic", true, false, false),
+            ("NextTrackAction", "Next Track", "", "media-skip-forward-symbolic", true, false, false),
+            ("PreviousTrackAction", "Previous Track", "", "media-skip-backward-symbolic", true, false, false),
+            ("PlaylistAction", "Play Playlist", "", "view-list-symbolic", true, false, false),
         ];
 
         specs
             .into_iter()
-            .map(|(stem, name, file, sym, k, d, t)| {
-                let (icon_path, icon_name) = icon_or(file, sym);
-                BridgeActionMeta {
-                    action_id: format!("{PLUGIN_ID}::{stem}"),
-                    action_name: name.to_string(),
-                    icon_path,
-                    icon_name,
-                    supports_key: k,
-                    supports_dial: d,
-                    supports_touchscreen: t,
-                }
+            .map(|(stem, name, sym_path, sym_name, k, d, t)| BridgeActionMeta {
+                action_id: format!("{PLUGIN_ID}::{stem}"),
+                action_name: name.to_string(),
+                icon_path: sym_path.to_string(),
+                icon_name: sym_name.to_string(),
+                supports_key: k,
+                supports_dial: d,
+                supports_touchscreen: t,
             })
             .collect()
     }
