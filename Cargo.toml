@@ -1,6 +1,6 @@
 [package]
 name = "ballista-mass"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Native Ballista Rust plugin for Music Assistant (v2+) playback, live artwork, playlists, and Stream Deck + dial cards"
 authors = ["oparada1988"]
