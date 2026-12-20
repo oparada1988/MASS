@@ -1438,7 +1438,8 @@ mod tests {
     fn japanese_cjk_fallback_resolves_non_tofu_glyphs() {
         let fonts = load_system_fonts();
         assert!(!fonts.is_empty(), "at least one system font must load");
-        if fonts.len() > 1 {
+        let has_cjk_font = fonts.iter().any(|f| f.glyph_id('ダ').0 != 0);
+        if has_cjk_font {
             for ch in ['ダ', 'ン', '・', 'メ', 'イ', 'ソ'] {
                 let (_, font, gid) = resolve_glyph(fonts, ch);
                 assert_ne!(gid.0, 0, "character '{ch}' should resolve via CJK fallback font");
