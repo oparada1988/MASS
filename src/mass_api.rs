@@ -15,6 +15,8 @@ pub struct MassConfig {
     pub token: String,
     #[serde(default = "default_true")]
     pub allow_insecure_tls: bool,
+    #[serde(default)]
+    pub selected_player_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -27,6 +29,7 @@ impl Default for MassConfig {
             server_url: "http://localhost:8095".to_string(),
             token: String::new(),
             allow_insecure_tls: true,
+            selected_player_id: None,
         }
     }
 }
@@ -49,8 +52,11 @@ pub struct MassPlayer {
 #[derive(Debug, Clone, Default)]
 pub struct MassPlaylist {
     pub uri: String,
+    pub item_id: String,
+    pub provider: String,
     pub name: String,
     pub image_url: Option<String>,
+    pub track_count: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -306,22 +312,47 @@ impl MassClient {
 
         let mut list = Vec::new();
         for item in items {
-            let Some(uri) = item.get("uri").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Untitled Playlist")
-                .to_string();
-            let image_url = resolve_image_url(item, &base);
-            list.push(MassPlaylist {
-                uri: uri.to_string(),
-                name,
-                image_url,
-            });
+            if let Some(pl) = parse_playlist(item, &base) {
+                list.push(pl);
+            }
         }
         Ok(list)
+    }
+
+    /// Fetches the song/track count for a Music Assistant playlist via `music/playlists/playlist_tracks`.
+    pub async fn get_playlist_track_count(&self, pl: &MassPlaylist) -> Option<usize> {
+        if let Some(n) = pl.track_count {
+            return Some(n);
+        }
+        if pl.item_id.is_empty() || pl.provider.is_empty() {
+            return None;
+        }
+        let res = match self
+            .send_command(
+                "music/playlists/playlist_tracks",
+                json!({
+                    "item_id": pl.item_id,
+                    "provider_instance_id_or_domain": pl.provider,
+                    "in_library_only": false,
+                }),
+                None,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => self
+                .send_command(
+                    "music/playlists/playlist_tracks",
+                    json!({
+                        "item_id": pl.item_id,
+                        "provider_instance_id_or_domain": pl.provider,
+                    }),
+                    None,
+                )
+                .await
+                .ok()?,
+        };
+        parse_track_count_response(&res)
     }
 
     /// Strictly passes only `player_id` to `players/cmd/*` and only `queue_id` to `player_queues/*`
@@ -571,6 +602,85 @@ impl MassClient {
             }
         }
     }
+}
+
+pub fn parse_playlist(item: &Value, base_url: &str) -> Option<MassPlaylist> {
+    let uri = item.get("uri").and_then(|v| v.as_str())?.to_string();
+    let name = item
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Untitled Playlist")
+        .to_string();
+    let item_id = item
+        .get("item_id")
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uri.rsplit('/').next().unwrap_or("").to_string());
+
+    let provider = item
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            item.get("provider_mappings")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|m| {
+                    m.get("provider_instance")
+                        .or_else(|| m.get("provider_domain"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                })
+        })
+        .unwrap_or_else(|| uri.split("://").next().unwrap_or("library").to_string());
+
+    let track_count = item
+        .get("total_tracks")
+        .or_else(|| item.get("track_count"))
+        .or_else(|| item.get("items_count"))
+        .or_else(|| item.get("metadata").and_then(|m| m.get("track_count")))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .or_else(|| {
+            item.get("tracks")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.len())
+        });
+
+    let image_url = resolve_image_url(item, base_url);
+    Some(MassPlaylist {
+        uri,
+        item_id,
+        provider,
+        name,
+        image_url,
+        track_count,
+    })
+}
+
+pub fn parse_track_count_response(res: &Value) -> Option<usize> {
+    if let Some(arr) = res.as_array() {
+        return Some(arr.len());
+    }
+    if let Some(obj) = res.as_object() {
+        if let Some(total) = obj
+            .get("total")
+            .or_else(|| obj.get("count"))
+            .and_then(|v| v.as_u64())
+        {
+            return Some(total as usize);
+        }
+        if let Some(arr) = obj.get("items").and_then(|v| v.as_array()) {
+            return Some(arr.len());
+        }
+    }
+    None
 }
 
 pub fn parse_player(item: &Value, base_url: &str) -> Option<MassPlayer> {

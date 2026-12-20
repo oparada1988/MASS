@@ -1,7 +1,7 @@
 {
   "id": "com_oparada_MusicAssistant",
   "name": "Music Assistant",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "author": "oparada1988",
   "license": "GPL-3.0-or-later",
   "runtime": "ballista",
@@ -100,9 +100,16 @@
     {
       "id": "com_oparada_MusicAssistant::PlaylistAction",
       "name": "Play Playlist",
-      "description": "Launch a Music Assistant playlist with live cover artwork on the key",
+      "description": "Launch a playlist on a key, or browse and play all playlists from a dial",
       "icon": "view-list-symbolic",
-      "surfaces": ["keys"]
+      "surfaces": ["keys", "dials"]
+    },
+    {
+      "id": "com_oparada_MusicAssistant::PlayerSelectorAction",
+      "name": "Select Player",
+      "description": "Browse Music Assistant players on a dial and press to set the active default player",
+      "icon": "assets/player-select-symbolic.svg",
+      "surfaces": ["dials"]
     }
   ]
 }

@@ -5,9 +5,10 @@ mod render;
 use mass_api::{load_saved_config, save_config, MassClient, MassConfig, MassPlayer, MassPlaylist};
 use protocol::{BridgeActionMeta, BridgeCommand, BridgeConfigRow, BridgeEvent, HostEmitter};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex;
 
@@ -28,6 +29,17 @@ struct PluginState {
     players: Vec<MassPlayer>,
     playlists: Vec<MassPlaylist>,
     slots: HashMap<String, SlotInstance>,
+    /// Global active default player chosen via `PlayerSelectorAction` (persisted in `config.json`).
+    selected_player_id: Option<String>,
+    /// Session cache of `playlist.uri -> track_count` fetched lazily for Playlist dials.
+    playlist_track_counts: HashMap<String, usize>,
+    playlist_track_fetches_in_flight: HashSet<String>,
+    /// Per-slot browsed playlist index on `PlaylistAction` dials.
+    dial_playlist_index: HashMap<String, usize>,
+    /// Brief visual confirmation timer when a playlist is launched from a dial.
+    dial_playlist_launched_until: HashMap<String, Instant>,
+    /// Per-slot browsed player index on `PlayerSelectorAction` dials.
+    dial_player_index: HashMap<String, usize>,
     connection_status: String,
     login_status: String,
     draft_username: String,
@@ -40,31 +52,28 @@ impl PluginState {
         p.is_file().then(|| p.to_string_lossy().to_string())
     }
 
+    fn resolve_key_icon(&self, svg_name: &str, legacy_png: &str) -> Option<String> {
+        self.resolve_asset(&format!("icons/{svg_name}"))
+            .or_else(|| self.resolve_asset(legacy_png))
+    }
+
     fn resolve_player<'a>(&'a self, settings: &HashMap<String, Value>) -> Option<&'a MassPlayer> {
-        let configured_id = settings
-            .get("player_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        if !configured_id.is_empty() {
-            if let Some(p) = self.players.iter().find(|p| p.player_id == configured_id) {
-                return Some(p);
-            }
-        }
-        // Smart "Auto" player selection: playing -> paused -> available -> first
+        resolve_player_from_list(&self.players, settings, self.selected_player_id.as_deref())
+    }
+
+    fn selected_player_name(&self) -> Option<String> {
+        let sid = self.selected_player_id.as_deref()?;
         self.players
             .iter()
-            .find(|p| p.available && p.state == "playing")
-            .or_else(|| self.players.iter().find(|p| p.available && p.state == "paused"))
-            .or_else(|| self.players.iter().find(|p| p.available))
-            .or_else(|| self.players.first())
+            .find(|p| p.player_id == sid)
+            .map(|p| p.name.clone())
     }
 
     fn build_action_metas(&self) -> Vec<BridgeActionMeta> {
         // Ballista Plugin Standard: use crisp monochrome symbolic icons in the Actions sidebar
-        // (Freedesktop `-symbolic` names or custom `*-symbolic.svg` files). Full-color assets in
-        // `assets/*.png` are reserved for the physical Stream Deck LCD keys and Store branding.
+        // (Freedesktop `-symbolic` names or custom `*-symbolic.svg` files).
         let play_pause_svg = self.resolve_asset("play-pause-symbolic.svg").unwrap_or_default();
+        let player_select_svg = self.resolve_asset("player-select-symbolic.svg").unwrap_or_default();
 
         let specs = [
             ("NowPlayingAction", "Now Playing & Volume", "", "multimedia-player-symbolic", true, true, true),
@@ -77,7 +86,8 @@ impl PluginState {
             ("StopAction", "Stop", "", "media-playback-stop-symbolic", true, false, false),
             ("NextTrackAction", "Next Track", "", "media-skip-forward-symbolic", true, false, false),
             ("PreviousTrackAction", "Previous Track", "", "media-skip-backward-symbolic", true, false, false),
-            ("PlaylistAction", "Play Playlist", "", "view-list-symbolic", true, false, false),
+            ("PlaylistAction", "Play Playlist", "", "view-list-symbolic", true, true, false),
+            ("PlayerSelectorAction", "Select Player", player_select_svg.as_str(), "audio-card-symbolic", false, true, false),
         ];
 
         specs
@@ -140,22 +150,48 @@ impl PluginState {
         rows
     }
 
-    fn build_action_config_rows(&self, inst: &SlotInstance) -> Vec<BridgeConfigRow> {
+    fn build_action_config_rows(&self, slot: &str, inst: &SlotInstance) -> Vec<BridgeConfigRow> {
         let mut rows = Vec::new();
+        let stem = action_stem(&inst.action_id);
+        let on_dial = is_dial_slot(slot);
+
+        // Dedicated inspector for the Player Selector dial action
+        if stem == "PlayerSelectorAction" {
+            let mut active_row = BridgeConfigRow::new(0, "ButtonRow", "Active Default Player");
+            active_row.subtitle = match self.selected_player_name() {
+                Some(name) => format!("Selected: {name} (used by all 'Auto' actions)"),
+                None => "Auto (follows currently playing player)".into(),
+            };
+            active_row.button_label = "Reset to Auto".into();
+            active_row.sensitive = self.selected_player_id.is_some();
+            rows.push(active_row);
+
+            let mut refresh_row = BridgeConfigRow::new(1, "ButtonRow", "Refresh Players");
+            refresh_row.subtitle = format!("{} player(s) discovered", self.players.len());
+            refresh_row.button_label = "Refresh".into();
+            rows.push(refresh_row);
+            return rows;
+        }
+
         let current_pid = inst
             .settings
             .get("player_id")
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        // Row 0: Target Player selector (common across all actions)
+        // Row 0: Target Player selector (common across all other actions)
         let mut player_row = BridgeConfigRow::new(0, "ComboRow", "Target Player");
-        player_row.subtitle = "Choose a specific player or Auto to follow active playback".into();
+        player_row.subtitle =
+            "Choose a specific player or Auto to follow Select Player / active playback".into();
         if self.players.is_empty() {
             player_row.options = vec!["Auto (No players loaded yet)".into()];
             player_row.selected = 0;
         } else {
-            let mut opts = vec!["Auto (Active / First Player)".to_string()];
+            let auto_lbl = match self.selected_player_name() {
+                Some(name) => format!("Auto (Active: {name})"),
+                None => "Auto (Active / First Player)".to_string(),
+            };
+            let mut opts = vec![auto_lbl];
             let mut sel = 0usize;
             for (i, p) in self.players.iter().enumerate() {
                 opts.push(p.name.clone());
@@ -168,7 +204,6 @@ impl PluginState {
         }
         rows.push(player_row);
 
-        let stem = action_stem(&inst.action_id);
         match stem {
             "NowPlayingAction" | "VolumeAction" | "PlayPauseAction" | "VolumeUpAction" | "VolumeDownAction" => {
                 let step_val = inst
@@ -194,29 +229,31 @@ impl PluginState {
                 rows.push(refresh_row);
             }
             "PlaylistAction" => {
-                let current_uri = inst
-                    .settings
-                    .get("playlist_uri")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let mut pl_row = BridgeConfigRow::new(1, "ComboRow", "Select Playlist");
-                if self.playlists.is_empty() {
-                    pl_row.options = vec!["No playlists loaded (click Refresh)".into()];
-                    pl_row.selected = 0;
-                    pl_row.sensitive = false;
-                } else {
-                    let mut opts = Vec::with_capacity(self.playlists.len());
-                    let mut sel = 0usize;
-                    for (i, pl) in self.playlists.iter().enumerate() {
-                        opts.push(pl.name.clone());
-                        if !current_uri.is_empty() && pl.uri == current_uri {
-                            sel = i;
+                if !on_dial {
+                    let current_uri = inst
+                        .settings
+                        .get("playlist_uri")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let mut pl_row = BridgeConfigRow::new(1, "ComboRow", "Select Playlist");
+                    if self.playlists.is_empty() {
+                        pl_row.options = vec!["No playlists loaded (click Refresh)".into()];
+                        pl_row.selected = 0;
+                        pl_row.sensitive = false;
+                    } else {
+                        let mut opts = Vec::with_capacity(self.playlists.len());
+                        let mut sel = 0usize;
+                        for (i, pl) in self.playlists.iter().enumerate() {
+                            opts.push(pl.name.clone());
+                            if !current_uri.is_empty() && pl.uri == current_uri {
+                                sel = i;
+                            }
                         }
+                        pl_row.options = opts;
+                        pl_row.selected = sel;
                     }
-                    pl_row.options = opts;
-                    pl_row.selected = sel;
+                    rows.push(pl_row);
                 }
-                rows.push(pl_row);
 
                 let opt_str = inst
                     .settings
@@ -236,15 +273,18 @@ impl PluginState {
                 };
                 rows.push(mode_row);
 
-                let show_lbl = inst
-                    .settings
-                    .get("show_title_label")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let mut lbl_row = BridgeConfigRow::new(3, "SwitchRow", "Display Playlist Title Label");
-                lbl_row.subtitle = "Show the playlist title at the bottom of the key".into();
-                lbl_row.active = show_lbl;
-                rows.push(lbl_row);
+                if !on_dial {
+                    let show_lbl = inst
+                        .settings
+                        .get("show_title_label")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let mut lbl_row =
+                        BridgeConfigRow::new(3, "SwitchRow", "Display Playlist Title Label");
+                    lbl_row.subtitle = "Show the playlist title at the bottom of the key".into();
+                    lbl_row.active = show_lbl;
+                    rows.push(lbl_row);
+                }
 
                 let mut refresh_row = BridgeConfigRow::new(4, "ButtonRow", "Refresh Data");
                 refresh_row.subtitle = format!(
@@ -267,6 +307,45 @@ impl PluginState {
     }
 }
 
+/// Resolves the effective target player:
+/// 1. Explicit `player_id` configured in the action's Inspector dropdown (always pinned).
+/// 2. Global `selected_player_id` set via the `Select Player` dial action (when action is on "Auto").
+/// 3. Automatic fallback: first `playing` -> `paused` -> `available` -> first player.
+fn resolve_player_from_list<'a>(
+    players: &'a [MassPlayer],
+    settings: &HashMap<String, Value>,
+    selected_player_id: Option<&str>,
+) -> Option<&'a MassPlayer> {
+    let configured_id = settings
+        .get("player_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !configured_id.is_empty() {
+        if let Some(p) = players.iter().find(|p| p.player_id == configured_id) {
+            return Some(p);
+        }
+    }
+    if let Some(sid) = selected_player_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = players.iter().find(|p| p.player_id == sid) {
+            return Some(p);
+        }
+    }
+    players
+        .iter()
+        .find(|p| p.available && p.state == "playing")
+        .or_else(|| players.iter().find(|p| p.available && p.state == "paused"))
+        .or_else(|| players.iter().find(|p| p.available))
+        .or_else(|| players.first())
+}
+
+fn wrap_index(current: usize, delta: i32, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    ((current as i64 + delta as i64).rem_euclid(len as i64)) as usize
+}
+
 fn action_stem(action_id: &str) -> &str {
     action_id.rsplit("::").next().unwrap_or(action_id)
 }
@@ -276,46 +355,163 @@ fn is_dial_slot(slot: &str) -> bool {
     base.starts_with("dial_")
 }
 
+fn spawn_playlist_track_count_fetch(
+    state: Arc<Mutex<PluginState>>,
+    emitter: HostEmitter,
+    slot: String,
+    pl: MassPlaylist,
+    rerender_slot: bool,
+) {
+    tokio::spawn(async move {
+        let client = {
+            let mut g = state.lock().await;
+            if pl.track_count.is_some()
+                || g.playlist_track_counts.contains_key(&pl.uri)
+                || !g.playlist_track_fetches_in_flight.insert(pl.uri.clone())
+            {
+                return;
+            }
+            g.client.clone()
+        };
+
+        let count_opt = client.get_playlist_track_count(&pl).await;
+        {
+            let mut g = state.lock().await;
+            g.playlist_track_fetches_in_flight.remove(&pl.uri);
+            if let Some(n) = count_opt {
+                g.playlist_track_counts.insert(pl.uri.clone(), n);
+                if let Some(existing) = g.playlists.iter_mut().find(|x| x.uri == pl.uri) {
+                    existing.track_count = Some(n);
+                }
+            }
+        }
+        if rerender_slot && count_opt.is_some() {
+            render_slot(state, &emitter, &slot).await;
+        }
+    });
+}
+
 async fn render_slot(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slot: &str) {
+    let on_dial = is_dial_slot(slot);
     let snapshot = {
-        let guard = state.lock().await;
+        let mut guard = state.lock().await;
         let Some(inst) = guard.slots.get(slot).cloned() else {
             return;
         };
         let player = guard.resolve_player(&inst.settings).cloned();
         let cache_dir = guard.cache_dir.clone();
         let client = guard.client.clone();
-        let asset_for = |f: &str| guard.resolve_asset(f);
         let stem = action_stem(&inst.action_id).to_string();
         let icon_file = match stem.as_str() {
-            "NowPlayingAction" => asset_for("now_playing.png"),
+            "NowPlayingAction" => guard.resolve_key_icon("now-playing.svg", "now_playing.png"),
             "VolumeAction" => {
                 if player.as_ref().map(|p| p.volume_muted).unwrap_or(false) {
-                    asset_for("mute.png").or_else(|| asset_for("volume.png"))
+                    guard.resolve_key_icon("volume-muted.svg", "mute.png")
                 } else {
-                    asset_for("volume.png")
+                    guard.resolve_key_icon("volume.svg", "volume.png")
                 }
             }
-            "VolumeUpAction" => asset_for("volume_up.png").or_else(|| asset_for("volume.png")),
-            "VolumeDownAction" => asset_for("volume_down.png").or_else(|| asset_for("volume.png")),
+            "VolumeUpAction" => guard.resolve_key_icon("volume-up.svg", "volume_up.png"),
+            "VolumeDownAction" => guard.resolve_key_icon("volume-down.svg", "volume_down.png"),
             "PlayPauseAction" => match player.as_ref().map(|p| p.state.as_str()) {
-                Some("playing") => asset_for("pause.png").or_else(|| asset_for("play_pause.png")),
-                Some("paused") => asset_for("play.png").or_else(|| asset_for("play_pause.png")),
-                _ => asset_for("play_pause.png"),
+                Some("playing") => guard.resolve_key_icon("pause.svg", "pause.png"),
+                Some("paused") => guard.resolve_key_icon("play.svg", "play.png"),
+                _ => guard.resolve_key_icon("play-pause.svg", "play_pause.png"),
             },
-            "PlayAction" => asset_for("play.png"),
-            "PauseAction" => asset_for("pause.png"),
-            "StopAction" => asset_for("stop.png"),
-            "NextTrackAction" => asset_for("next.png"),
-            "PreviousTrackAction" => asset_for("prev.png"),
-            "PlaylistAction" => asset_for("playlist.png"),
+            "PlayAction" => guard.resolve_key_icon("play.svg", "play.png"),
+            "PauseAction" => guard.resolve_key_icon("pause.svg", "pause.png"),
+            "StopAction" => guard.resolve_key_icon("stop.svg", "stop.png"),
+            "NextTrackAction" => guard.resolve_key_icon("next.svg", "next.png"),
+            "PreviousTrackAction" => guard.resolve_key_icon("prev.svg", "prev.png"),
+            "PlaylistAction" => guard.resolve_key_icon("playlist.svg", "playlist.png"),
             _ => None,
         };
-        (inst, player, cache_dir, client, stem, icon_file)
+
+        // Snapshot dial-browser state when needed
+        let dial_playlist_data = if stem == "PlaylistAction" && on_dial {
+            let total = guard.playlists.len();
+            if total > 0 {
+                let idx = guard
+                    .dial_playlist_index
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(total - 1);
+                let pl = guard.playlists[idx].clone();
+                let count = pl
+                    .track_count
+                    .or_else(|| guard.playlist_track_counts.get(&pl.uri).copied());
+                let neighbors = [
+                    guard.playlists[(idx + 1) % total].clone(),
+                    guard.playlists[(idx + total - 1) % total].clone(),
+                ];
+                let launched = guard
+                    .dial_playlist_launched_until
+                    .get(slot)
+                    .map(|until| Instant::now() < *until)
+                    .unwrap_or(false);
+                Some((Some(pl), count, idx, total, neighbors, launched))
+            } else {
+                Some((None, None, 0, 0, [MassPlaylist::default(), MassPlaylist::default()], false))
+            }
+        } else {
+            None
+        };
+
+        let dial_player_data = if stem == "PlayerSelectorAction" {
+            let total = guard.players.len();
+            if total > 0 {
+                let idx = if let Some(&saved_idx) = guard.dial_player_index.get(slot) {
+                    saved_idx.min(total - 1)
+                } else {
+                    let initial = guard
+                        .selected_player_id
+                        .as_deref()
+                        .and_then(|sid| guard.players.iter().position(|p| p.player_id == sid))
+                        .or_else(|| {
+                            let empty = HashMap::new();
+                            let auto_p = guard.resolve_player(&empty)?;
+                            guard
+                                .players
+                                .iter()
+                                .position(|p| p.player_id == auto_p.player_id)
+                        })
+                        .unwrap_or(0);
+                    guard.dial_player_index.insert(slot.to_string(), initial);
+                    initial
+                };
+                let browsed = guard.players[idx].clone();
+                let is_active = if let Some(ref sid) = guard.selected_player_id {
+                    browsed.player_id == *sid
+                } else {
+                    let empty = HashMap::new();
+                    guard
+                        .resolve_player(&empty)
+                        .map(|ap| ap.player_id == browsed.player_id)
+                        .unwrap_or(false)
+                };
+                Some((Some(browsed), is_active, idx, total))
+            } else {
+                Some((None, false, 0, 0))
+            }
+        } else {
+            None
+        };
+
+        (
+            inst,
+            player,
+            cache_dir,
+            client,
+            stem,
+            icon_file,
+            dial_playlist_data,
+            dial_player_data,
+        )
     };
 
-    let (inst, player_opt, cache_dir, client, stem, icon_file) = snapshot;
-    let on_dial = is_dial_slot(slot);
+    let (inst, player_opt, cache_dir, client, stem, icon_file, dial_playlist_data, dial_player_data) =
+        snapshot;
 
     match stem.as_str() {
         "NowPlayingAction" => {
@@ -355,7 +551,7 @@ async fn render_slot(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slot
                 } else {
                     "Now Playing".to_string()
                 };
-                emitter.set_label(slot, "bottom", &lbl, Some(12));
+                emitter.set_label(slot, "bottom", &lbl, None);
             }
         }
         "VolumeAction" => {
@@ -384,107 +580,235 @@ async fn render_slot(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slot
                 } else {
                     format!("{}%", p.volume_level)
                 };
-                emitter.set_label(slot, "bottom", &lbl, Some(13));
+                emitter.set_label(slot, "bottom", &lbl, None);
             }
         }
         "VolumeUpAction" => {
             if let Some(ref ic) = icon_file {
                 emitter.set_media(slot, ic, Some(1.0));
             }
-            emitter.set_label(slot, "bottom", "Vol +", Some(12));
+            emitter.set_label(slot, "bottom", "Vol +", None);
         }
         "VolumeDownAction" => {
             if let Some(ref ic) = icon_file {
                 emitter.set_media(slot, ic, Some(1.0));
             }
-            emitter.set_label(slot, "bottom", "Vol -", Some(12));
+            emitter.set_label(slot, "bottom", "Vol -", None);
         }
         "PlayPauseAction" => {
-            if let Some(ref ic) = icon_file {
-                emitter.set_media(slot, ic, Some(1.0));
+            let p = player_opt.unwrap_or_else(|| MassPlayer {
+                name: "Music Assistant".into(),
+                state: "idle".into(),
+                volume_level: 50,
+                ..Default::default()
+            });
+            if on_dial {
+                if let Some(card) = render::render_play_pause_dial(
+                    &cache_dir,
+                    slot,
+                    &p.name,
+                    &p.media_title,
+                    &p.state,
+                    p.volume_level,
+                    p.volume_muted,
+                ) {
+                    emitter.set_media(slot, &card.to_string_lossy(), Some(1.0));
+                    emitter.set_label(slot, "bottom", "", None);
+                }
+            } else {
+                if let Some(ref ic) = icon_file {
+                    emitter.set_media(slot, ic, Some(1.0));
+                }
+                let lbl = match p.state.as_str() {
+                    "playing" => "Playing",
+                    "paused" => "Paused",
+                    _ => "Play/Pause",
+                };
+                emitter.set_label(slot, "bottom", lbl, None);
             }
-            let lbl = match player_opt.as_ref().map(|p| p.state.as_str()) {
-                Some("playing") => "Playing",
-                Some("paused") => "Paused",
-                _ => "Play/Pause",
-            };
-            emitter.set_label(slot, "bottom", lbl, Some(12));
         }
         "PlayAction" => {
             if let Some(ref ic) = icon_file {
                 emitter.set_media(slot, ic, Some(1.0));
             }
-            emitter.set_label(slot, "bottom", "Play", Some(12));
+            emitter.set_label(slot, "bottom", "Play", None);
         }
         "PauseAction" => {
             if let Some(ref ic) = icon_file {
                 emitter.set_media(slot, ic, Some(1.0));
             }
-            emitter.set_label(slot, "bottom", "Pause", Some(12));
+            emitter.set_label(slot, "bottom", "Pause", None);
         }
         "StopAction" => {
             if let Some(ref ic) = icon_file {
                 emitter.set_media(slot, ic, Some(1.0));
             }
-            emitter.set_label(slot, "bottom", "Stop", Some(12));
+            emitter.set_label(slot, "bottom", "Stop", None);
         }
         "NextTrackAction" => {
             if let Some(ref ic) = icon_file {
                 emitter.set_media(slot, ic, Some(1.0));
             }
-            emitter.set_label(slot, "bottom", "Next", Some(12));
+            emitter.set_label(slot, "bottom", "Next", None);
         }
         "PreviousTrackAction" => {
             if let Some(ref ic) = icon_file {
                 emitter.set_media(slot, ic, Some(1.0));
             }
-            emitter.set_label(slot, "bottom", "Previous", Some(12));
+            emitter.set_label(slot, "bottom", "Previous", None);
         }
         "PlaylistAction" => {
-            let pl_name = inst
-                .settings
-                .get("playlist_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let show_lbl = inst
-                .settings
-                .get("show_title_label")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let cached = inst
-                .settings
-                .get("cached_image_path")
-                .and_then(|v| v.as_str())
-                .filter(|p| Path::new(p).is_file())
-                .map(PathBuf::from);
-
-            let cover = if let Some(c) = cached {
-                Some(c)
-            } else if let Some(url) = inst
-                .settings
-                .get("playlist_image_url")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                client.download_artwork(url).await
+            if on_dial {
+                if let Some((pl_opt, count_opt, idx, total, neighbors, launched)) =
+                    dial_playlist_data
+                {
+                    let target_player_name = player_opt
+                        .as_ref()
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("");
+                    if let Some(pl) = pl_opt {
+                        let cover = match pl.image_url.as_deref() {
+                            Some(url) if !url.is_empty() => client.download_artwork(url).await,
+                            _ => None,
+                        };
+                        if let Some(card) = render::render_playlist_dial(
+                            &cache_dir,
+                            slot,
+                            &pl.name,
+                            count_opt,
+                            idx + 1,
+                            total,
+                            target_player_name,
+                            launched,
+                            cover.as_deref(),
+                        ) {
+                            emitter.set_media(slot, &card.to_string_lossy(), Some(1.0));
+                            emitter.set_label(slot, "bottom", "", None);
+                        }
+                        // Lazily fetch & cache track count for active playlist and prefetch neighbors
+                        if count_opt.is_none() {
+                            spawn_playlist_track_count_fetch(
+                                state.clone(),
+                                emitter.clone(),
+                                slot.to_string(),
+                                pl,
+                                true,
+                            );
+                        }
+                        if total > 1 {
+                            for nb in neighbors {
+                                if !nb.uri.is_empty() {
+                                    spawn_playlist_track_count_fetch(
+                                        state.clone(),
+                                        emitter.clone(),
+                                        slot.to_string(),
+                                        nb.clone(),
+                                        false,
+                                    );
+                                    if let Some(url) = nb.image_url {
+                                        let c_bg = client.clone();
+                                        tokio::spawn(async move {
+                                            let _ = c_bg.download_artwork(&url).await;
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(card) = render::render_playlist_dial(
+                        &cache_dir,
+                        slot,
+                        "No Playlists",
+                        None,
+                        0,
+                        0,
+                        target_player_name,
+                        false,
+                        None,
+                    ) {
+                        emitter.set_media(slot, &card.to_string_lossy(), Some(1.0));
+                        emitter.set_label(slot, "bottom", "", None);
+                    }
+                }
             } else {
-                None
-            };
+                // Key mode remains completely unchanged (single configured playlist)
+                let pl_name = inst
+                    .settings
+                    .get("playlist_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let show_lbl = inst
+                    .settings
+                    .get("show_title_label")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let cached = inst
+                    .settings
+                    .get("cached_image_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|p| Path::new(p).is_file())
+                    .map(PathBuf::from);
 
-            if let Some(c) = cover {
-                emitter.set_media(slot, &c.to_string_lossy(), Some(1.0));
-            } else if let Some(ref ic) = icon_file {
-                emitter.set_media(slot, ic, Some(1.0));
+                let cover = if let Some(c) = cached {
+                    Some(c)
+                } else if let Some(url) = inst
+                    .settings
+                    .get("playlist_image_url")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    client.download_artwork(url).await
+                } else {
+                    None
+                };
+
+                if let Some(c) = cover {
+                    emitter.set_media(slot, &c.to_string_lossy(), Some(1.0));
+                } else if let Some(ref ic) = icon_file {
+                    emitter.set_media(slot, ic, Some(1.0));
+                }
+                let lbl = if show_lbl && !pl_name.is_empty() {
+                    pl_name
+                } else if show_lbl {
+                    "Playlist".to_string()
+                } else {
+                    String::new()
+                };
+                emitter.set_label(slot, "bottom", &lbl, None);
             }
-            let lbl = if show_lbl && !pl_name.is_empty() {
-                pl_name
-            } else if show_lbl {
-                "Playlist".to_string()
-            } else {
-                String::new()
-            };
-            emitter.set_label(slot, "bottom", &lbl, Some(12));
+        }
+        "PlayerSelectorAction" => {
+            if let Some((browsed_opt, is_active, idx, total)) = dial_player_data {
+                if let Some(p) = browsed_opt {
+                    if let Some(card) = render::render_player_selector_dial(
+                        &cache_dir,
+                        slot,
+                        &p.name,
+                        &p.state,
+                        p.volume_level,
+                        p.volume_muted,
+                        is_active,
+                        idx + 1,
+                        total,
+                    ) {
+                        emitter.set_media(slot, &card.to_string_lossy(), Some(1.0));
+                        emitter.set_label(slot, "bottom", "", None);
+                    }
+                } else if let Some(card) = render::render_player_selector_dial(
+                    &cache_dir,
+                    slot,
+                    "No Players Found",
+                    "idle",
+                    0,
+                    false,
+                    false,
+                    0,
+                    0,
+                ) {
+                    emitter.set_media(slot, &card.to_string_lossy(), Some(1.0));
+                    emitter.set_label(slot, "bottom", "", None);
+                }
+            }
         }
         _ => {}
     }
@@ -499,6 +823,98 @@ async fn render_all_slots(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter)
 
 #[tokio::main]
 async fn main() {
+    // Visual preview generator (`ballista-mass --preview <out_dir>`) for pre-release inspection
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--preview") {
+        let out_dir = args
+            .get(2)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp/mass_previews"));
+        let _ = std::fs::create_dir_all(&out_dir);
+        let cards: [(&str, image::RgbaImage); 7] = [
+            (
+                "dial_now_playing",
+                render::render_now_playing_dial_image(
+                    "Office",
+                    "Bohemian Rhapsody",
+                    "Queen",
+                    "playing",
+                    72,
+                    false,
+                    None,
+                ),
+            ),
+            (
+                "dial_volume",
+                render::render_volume_dial_image("Office", 68, false),
+            ),
+            (
+                "dial_play_pause",
+                render::render_play_pause_dial_image(
+                    "Office",
+                    "Bohemian Rhapsody",
+                    "playing",
+                    72,
+                    false,
+                ),
+            ),
+            (
+                "dial_playlist",
+                render::render_playlist_dial_image(
+                    "All 90s Hits & Classics",
+                    Some(42),
+                    3,
+                    19,
+                    "Office",
+                    false,
+                    None,
+                ),
+            ),
+            (
+                "dial_playlist_jp",
+                render::render_playlist_dial_image(
+                    "Dan Mason ダン・メイソン Radio",
+                    Some(46),
+                    5,
+                    19,
+                    "Office",
+                    false,
+                    None,
+                ),
+            ),
+            (
+                "dial_player_selector",
+                render::render_player_selector_dial_image(
+                    "Living Room",
+                    "playing",
+                    65,
+                    false,
+                    true,
+                    2,
+                    5,
+                ),
+            ),
+            (
+                "dial_player_selector_browse",
+                render::render_player_selector_dial_image(
+                    "Office Speaker",
+                    "idle",
+                    45,
+                    false,
+                    false,
+                    3,
+                    5,
+                ),
+            ),
+        ];
+        for (name, img) in cards {
+            let dest = out_dir.join(format!("{name}.png"));
+            let _ = img.save(&dest);
+            println!("Wrote {}", dest.display());
+        }
+        return;
+    }
+
     let plugin_dir = std::env::var("BALLISTA_PLUGIN_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -510,6 +926,10 @@ async fn main() {
         .unwrap_or_else(|_| std::env::temp_dir().join("ballista_mass_cache"));
 
     let saved_cfg: MassConfig = load_saved_config(&data_dir);
+    let initial_selected_player = saved_cfg
+        .selected_player_id
+        .clone()
+        .filter(|s| !s.trim().is_empty());
     let client = MassClient::new(saved_cfg, cache_dir.clone());
     let emitter = HostEmitter::new();
 
@@ -521,6 +941,12 @@ async fn main() {
         players: Vec::new(),
         playlists: Vec::new(),
         slots: HashMap::new(),
+        selected_player_id: initial_selected_player,
+        playlist_track_counts: HashMap::new(),
+        playlist_track_fetches_in_flight: HashSet::new(),
+        dial_playlist_index: HashMap::new(),
+        dial_playlist_launched_until: HashMap::new(),
+        dial_player_index: HashMap::new(),
         connection_status: "Not tested yet".into(),
         login_status: String::new(),
         draft_username: String::new(),
@@ -566,10 +992,15 @@ async fn main() {
     // Background initial playlist preload
     {
         let pl_state = state.clone();
+        let pl_emitter = emitter.clone();
         let pl_client = client.clone();
         tokio::spawn(async move {
             if let Ok(pls) = pl_client.get_playlists().await {
-                pl_state.lock().await.playlists = pls;
+                {
+                    let mut g = pl_state.lock().await;
+                    g.playlists = pls;
+                }
+                render_all_slots(pl_state, &pl_emitter).await;
             }
         });
     }
@@ -637,7 +1068,9 @@ async fn main() {
                         }
                         if let Some(rows) = {
                             let g = st.lock().await;
-                            g.slots.get(&slot).map(|inst| g.build_action_config_rows(inst))
+                            g.slots
+                                .get(&slot)
+                                .map(|inst| g.build_action_config_rows(&slot, inst))
                         } {
                             em.emit(&BridgeEvent::ActionConfigRows {
                                 slot: slot.clone(),
@@ -650,19 +1083,30 @@ async fn main() {
             }
             "destroy_action" => {
                 if let Some(slot) = cmd.slot {
-                    state.lock().await.slots.remove(&slot);
+                    let mut g = state.lock().await;
+                    g.slots.remove(&slot);
+                    g.dial_playlist_index.remove(&slot);
+                    g.dial_playlist_launched_until.remove(&slot);
+                    g.dial_player_index.remove(&slot);
                 }
             }
             "clear_all_actions" => {
-                state.lock().await.slots.clear();
+                let mut g = state.lock().await;
+                g.slots.clear();
+                g.dial_playlist_index.clear();
+                g.dial_playlist_launched_until.clear();
+                g.dial_player_index.clear();
             }
             "clear_device_actions" => {
                 if let Some(dev_key) = cmd.slot {
                     let prefix = format!("{dev_key}::");
-                    state
-                        .lock()
-                        .await
-                        .slots
+                    let mut g = state.lock().await;
+                    g.slots.retain(|slot, _| !slot.starts_with(&prefix));
+                    g.dial_playlist_index
+                        .retain(|slot, _| !slot.starts_with(&prefix));
+                    g.dial_playlist_launched_until
+                        .retain(|slot, _| !slot.starts_with(&prefix));
+                    g.dial_player_index
                         .retain(|slot, _| !slot.starts_with(&prefix));
                 }
             }
@@ -771,7 +1215,9 @@ async fn main() {
                                     let g = st.lock().await;
                                     g.slots
                                         .iter()
-                                        .map(|(s, inst)| (s.clone(), g.build_action_config_rows(inst)))
+                                        .map(|(s, inst)| {
+                                            (s.clone(), g.build_action_config_rows(s, inst))
+                                        })
                                         .collect()
                                 };
                                 for (s, rows) in slot_rows {
@@ -877,7 +1323,7 @@ async fn main() {
                         }
                         let guard = st.lock().await;
                         if let Some(inst) = guard.slots.get(&slot) {
-                            let rows = guard.build_action_config_rows(inst);
+                            let rows = guard.build_action_config_rows(&slot, inst);
                             em.emit(&BridgeEvent::ActionConfigRows { slot, rows });
                         }
                     });
@@ -946,7 +1392,7 @@ async fn main() {
                             }
                             let s_clone = inst.settings.clone();
                             let inst_copy = inst.clone();
-                            let rows = guard.build_action_config_rows(&inst_copy);
+                            let rows = guard.build_action_config_rows(&slot, &inst_copy);
                             (s_clone, rows)
                         };
                         em.set_settings(&slot, updated_settings);
@@ -960,23 +1406,63 @@ async fn main() {
             }
             "trigger_action_config_button" => {
                 if let Some(slot) = cmd.slot {
+                    let btn_idx = cmd.index.unwrap_or(usize::MAX);
                     let st = state.clone();
                     let em = emitter.clone();
                     tokio::spawn(async move {
+                        let is_player_reset = {
+                            let g = st.lock().await;
+                            g.slots
+                                .get(&slot)
+                                .map(|i| {
+                                    action_stem(&i.action_id) == "PlayerSelectorAction"
+                                        && btn_idx == 0
+                                })
+                                .unwrap_or(false)
+                        };
+
+                        if is_player_reset {
+                            let (client, data_dir) = {
+                                let mut g = st.lock().await;
+                                g.selected_player_id = None;
+                                (g.client.clone(), g.data_dir.clone())
+                            };
+                            let mut cfg = client.get_config().await;
+                            cfg.selected_player_id = None;
+                            client.set_config(cfg.clone()).await;
+                            save_config(&data_dir, &cfg);
+
+                            let all_rows: Vec<(String, Vec<BridgeConfigRow>)> = {
+                                let g = st.lock().await;
+                                g.slots
+                                    .iter()
+                                    .map(|(s, inst)| {
+                                        (s.clone(), g.build_action_config_rows(s, inst))
+                                    })
+                                    .collect()
+                            };
+                            for (s, rows) in all_rows {
+                                em.emit(&BridgeEvent::ActionConfigRows { slot: s, rows });
+                            }
+                            render_all_slots(st, &em).await;
+                            return;
+                        }
+
                         let client = st.lock().await.client.clone();
                         let players = client.get_players().await.unwrap_or_default();
                         let playlists = client.get_playlists().await.unwrap_or_default();
-                        let rows_opt = {
+                        let all_rows: Vec<(String, Vec<BridgeConfigRow>)> = {
                             let mut g = st.lock().await;
                             g.players = players;
                             g.playlists = playlists;
-                            g.slots.get(&slot).map(|inst| g.build_action_config_rows(inst))
+                            g.playlist_track_counts.clear();
+                            g.slots
+                                .iter()
+                                .map(|(s, inst)| (s.clone(), g.build_action_config_rows(s, inst)))
+                                .collect()
                         };
-                        if let Some(rows) = rows_opt {
-                            em.emit(&BridgeEvent::ActionConfigRows {
-                                slot: slot.clone(),
-                                rows,
-                            });
+                        for (s, rows) in all_rows {
+                            em.emit(&BridgeEvent::ActionConfigRows { slot: s, rows });
                         }
                         render_all_slots(st, &em).await;
                     });
@@ -1019,21 +1505,92 @@ async fn main() {
 }
 
 async fn handle_press(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slot: &str) {
+    let on_dial = is_dial_slot(slot);
     let ctx = {
         let g = state.lock().await;
         let Some(inst) = g.slots.get(slot).cloned() else {
             return;
         };
         let player = g.resolve_player(&inst.settings).cloned();
-        (g.client.clone(), inst, player)
+        let browsed_pl = if action_stem(&inst.action_id) == "PlaylistAction" && on_dial {
+            let total = g.playlists.len();
+            if total > 0 {
+                let idx = g
+                    .dial_playlist_index
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(total - 1);
+                Some(g.playlists[idx].clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let browsed_player = if action_stem(&inst.action_id) == "PlayerSelectorAction" {
+            let total = g.players.len();
+            if total > 0 {
+                let idx = g
+                    .dial_player_index
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(total - 1);
+                Some(g.players[idx].clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (
+            g.client.clone(),
+            g.data_dir.clone(),
+            inst,
+            player,
+            browsed_pl,
+            browsed_player,
+        )
     };
-    let (client, inst, player_opt) = ctx;
+    let (client, data_dir, inst, player_opt, browsed_pl, browsed_player) = ctx;
+    let stem = action_stem(&inst.action_id);
+
+    // Player Selector dial press: commit the browsed player as global Active Default Player
+    if stem == "PlayerSelectorAction" {
+        let Some(chosen) = browsed_player else {
+            emitter.show_error(slot, 1);
+            return;
+        };
+        {
+            let mut g = state.lock().await;
+            g.selected_player_id = Some(chosen.player_id.clone());
+        }
+        let mut cfg = client.get_config().await;
+        cfg.selected_player_id = Some(chosen.player_id.clone());
+        client.set_config(cfg.clone()).await;
+        save_config(&data_dir, &cfg);
+
+        // Refresh config rows (updates "Auto (Active: ...)" captions) & re-render all slots
+        let all_rows: Vec<(String, Vec<BridgeConfigRow>)> = {
+            let g = state.lock().await;
+            g.slots
+                .iter()
+                .map(|(s, i)| (s.clone(), g.build_action_config_rows(s, i)))
+                .collect()
+        };
+        for (s, rows) in all_rows {
+            emitter.emit(&BridgeEvent::ActionConfigRows { slot: s, rows });
+        }
+        render_all_slots(state, emitter).await;
+        return;
+    }
+
     let Some(player) = player_opt else {
         emitter.show_error(slot, 1);
         return;
     };
 
-    let stem = action_stem(&inst.action_id);
     let res = match stem {
         "NowPlayingAction" | "PlayPauseAction" => {
             client.player_command(&player.player_id, "play_pause").await
@@ -1080,20 +1637,44 @@ async fn handle_press(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slo
             client.set_volume(&player.player_id, new_vol).await
         }
         "PlaylistAction" => {
-            let uri = inst
-                .settings
-                .get("playlist_uri")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
             let opt = inst
                 .settings
                 .get("queue_option")
                 .and_then(|v| v.as_str())
                 .unwrap_or("replace");
-            if uri.is_empty() {
-                Err("No playlist selected".into())
+            if on_dial {
+                if let Some(pl) = browsed_pl {
+                    let r = client.play_playlist(&player.player_id, &pl.uri, opt).await;
+                    if r.is_ok() {
+                        {
+                            let mut g = state.lock().await;
+                            g.dial_playlist_launched_until
+                                .insert(slot.to_string(), Instant::now() + Duration::from_millis(1500));
+                        }
+                        render_slot(state.clone(), emitter, slot).await;
+                        let st_clear = state.clone();
+                        let em_clear = emitter.clone();
+                        let slot_clear = slot.to_string();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(1550)).await;
+                            render_slot(st_clear, &em_clear, &slot_clear).await;
+                        });
+                    }
+                    r
+                } else {
+                    Err("No playlists loaded".into())
+                }
             } else {
-                client.play_playlist(&player.player_id, uri, opt).await
+                let uri = inst
+                    .settings
+                    .get("playlist_uri")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if uri.is_empty() {
+                    Err("No playlist selected".into())
+                } else {
+                    client.play_playlist(&player.player_id, uri, opt).await
+                }
             }
         }
         _ => Ok(()),
@@ -1113,6 +1694,55 @@ async fn handle_dial_turn(
     if delta == 0 {
         return;
     }
+    let stem = {
+        let g = state.lock().await;
+        let Some(inst) = g.slots.get(slot) else {
+            return;
+        };
+        action_stem(&inst.action_id).to_string()
+    };
+
+    // Playlist Browser Dial: rotate cycles through all loaded Music Assistant playlists
+    if stem == "PlaylistAction" {
+        let changed = {
+            let mut g = state.lock().await;
+            let total = g.playlists.len();
+            if total == 0 {
+                false
+            } else {
+                let cur = g.dial_playlist_index.get(slot).copied().unwrap_or(0).min(total - 1);
+                let next = wrap_index(cur, delta, total);
+                g.dial_playlist_index.insert(slot.to_string(), next);
+                g.dial_playlist_launched_until.remove(slot);
+                true
+            }
+        };
+        if changed {
+            render_slot(state, emitter, slot).await;
+        }
+        return;
+    }
+
+    // Player Selector Dial: rotate cycles through all discovered Music Assistant players
+    if stem == "PlayerSelectorAction" {
+        let changed = {
+            let mut g = state.lock().await;
+            let total = g.players.len();
+            if total == 0 {
+                false
+            } else {
+                let cur = g.dial_player_index.get(slot).copied().unwrap_or(0).min(total - 1);
+                let next = wrap_index(cur, delta, total);
+                g.dial_player_index.insert(slot.to_string(), next);
+                true
+            }
+        };
+        if changed {
+            render_slot(state, emitter, slot).await;
+        }
+        return;
+    }
+
     let ctx = {
         let g = state.lock().await;
         let Some(inst) = g.slots.get(slot).cloned() else {
@@ -1161,12 +1791,12 @@ async fn handle_touch_tap(
         (g.client.clone(), inst, player)
     };
     let (client, inst, player_opt) = ctx;
-    let Some(player) = player_opt else {
-        return;
-    };
 
     let stem = action_stem(&inst.action_id);
     if stem == "NowPlayingAction" {
+        let Some(player) = player_opt else {
+            return;
+        };
         let cmd = if norm_x < 0.33 {
             "previous"
         } else if norm_x > 0.67 {
@@ -1179,5 +1809,118 @@ async fn handle_touch_tap(
         }
     } else {
         handle_press(state, emitter, slot).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_player(id: &str, name: &str, state: &str) -> MassPlayer {
+        MassPlayer {
+            player_id: id.into(),
+            name: name.into(),
+            available: true,
+            state: state.into(),
+            volume_level: 50,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_player_honors_explicit_pin_then_selected_default_then_auto_playing() {
+        let players = vec![
+            mk_player("p_office", "Office", "idle"),
+            mk_player("p_living", "Living Room", "playing"),
+            mk_player("p_kitchen", "Kitchen", "idle"),
+        ];
+
+        // 1. Auto (no explicit pin, no global selection) -> picks active playing player
+        let auto_settings = HashMap::new();
+        assert_eq!(
+            resolve_player_from_list(&players, &auto_settings, None)
+                .map(|p| p.player_id.as_str()),
+            Some("p_living")
+        );
+
+        // 2. Auto with Select Player active ("p_office") -> updates playlist & all Auto actions!
+        assert_eq!(
+            resolve_player_from_list(&players, &auto_settings, Some("p_office"))
+                .map(|p| p.player_id.as_str()),
+            Some("p_office")
+        );
+
+        // 3. Explicit player pin in Inspector overrides Select Player global default
+        let mut pinned = HashMap::new();
+        pinned.insert("player_id".into(), json!("p_kitchen"));
+        assert_eq!(
+            resolve_player_from_list(&players, &pinned, Some("p_office"))
+                .map(|p| p.player_id.as_str()),
+            Some("p_kitchen")
+        );
+    }
+
+    #[test]
+    fn wrap_index_handles_forward_and_backward_dial_rotation() {
+        assert_eq!(wrap_index(0, 1, 5), 1);
+        assert_eq!(wrap_index(4, 1, 5), 0);
+        assert_eq!(wrap_index(0, -1, 5), 4);
+        assert_eq!(wrap_index(1, -3, 5), 3);
+        assert_eq!(wrap_index(0, 1, 0), 0);
+    }
+
+    #[test]
+    fn parse_playlist_and_track_count_extracts_metadata_cleanly() {
+        let item = json!({
+            "uri": "library://playlist/17",
+            "item_id": "17",
+            "provider": "library",
+            "name": "All 90s Hits",
+            "metadata": { "images": [{ "path": "http://example.com/cover.jpg" }] }
+        });
+        let pl = mass_api::parse_playlist(&item, "http://localhost:8095").unwrap();
+        assert_eq!(pl.uri, "library://playlist/17");
+        assert_eq!(pl.item_id, "17");
+        assert_eq!(pl.provider, "library");
+        assert_eq!(pl.name, "All 90s Hits");
+        assert_eq!(pl.track_count, None);
+
+        assert_eq!(
+            mass_api::parse_track_count_response(&json!([{"id": 1}, {"id": 2}, {"id": 3}])),
+            Some(3)
+        );
+        assert_eq!(
+            mass_api::parse_track_count_response(&json!({"total": 42, "items": []})),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn all_transparent_key_svgs_exist_and_have_no_opaque_bg() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
+        let expected = [
+            "play-pause.svg",
+            "play.svg",
+            "pause.svg",
+            "stop.svg",
+            "next.svg",
+            "prev.svg",
+            "playlist.svg",
+            "volume.svg",
+            "volume-up.svg",
+            "volume-down.svg",
+            "volume-muted.svg",
+            "now-playing.svg",
+        ];
+        for name in expected {
+            let p = dir.join(name);
+            assert!(p.is_file(), "missing transparent key SVG: {}", p.display());
+            let txt = std::fs::read_to_string(&p).unwrap();
+            assert!(txt.contains("viewBox=\"0 0 128 128\""));
+            assert!(!txt.contains("#00a") && !txt.contains("width=\"128\" height=\"128\" fill"));
+        }
+        assert!(Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/player-select-symbolic.svg")
+            .is_file());
     }
 }

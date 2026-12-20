@@ -25,6 +25,10 @@ cp "bin/${PLATFORM}/ballista-mass" "${PKG_ROOT}/bin/${PLATFORM}/ballista-mass"
 if compgen -G "assets/*.png" > /dev/null || compgen -G "assets/*.svg" > /dev/null; then
   cp assets/*.png assets/*.svg "${PKG_ROOT}/assets/" 2>/dev/null || true
 fi
+if [ -d "assets/icons" ]; then
+  mkdir -p "${PKG_ROOT}/assets/icons"
+  cp assets/icons/*.svg "${PKG_ROOT}/assets/icons/" 2>/dev/null || true
+fi
 
 OUT_ZIP="${SCRIPT_DIR}/dist/MASS-v${VERSION}-${PLATFORM}.zip"
 rm -f "$OUT_ZIP"

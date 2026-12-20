@@ -59,6 +59,10 @@ jobs:
           if compgen -G "assets/*.png" > /dev/null || compgen -G "assets/*.svg" > /dev/null; then
             cp assets/*.png assets/*.svg pkg/com_oparada_MusicAssistant/assets/ 2>/dev/null || true
           fi
+          if [ -d "assets/icons" ]; then
+            mkdir -p pkg/com_oparada_MusicAssistant/assets/icons
+            cp assets/icons/*.svg pkg/com_oparada_MusicAssistant/assets/icons/ 2>/dev/null || true
+          fi
           (cd pkg && zip -r "../MASS-v${VERSION}.zip" com_oparada_MusicAssistant)
 
       - name: Upload Release Asset
