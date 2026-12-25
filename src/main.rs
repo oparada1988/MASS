@@ -2,7 +2,9 @@ mod mass_api;
 mod protocol;
 mod render;
 
-use mass_api::{load_saved_config, save_config, MassClient, MassConfig, MassPlayer, MassPlaylist};
+use mass_api::{
+    load_saved_config, save_config, MassClient, MassConfig, MassPlayer, MassPlaylist, MassWsUpdate,
+};
 use protocol::{BridgeActionMeta, BridgeCommand, BridgeConfigRow, BridgeEvent, HostEmitter};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -21,6 +23,16 @@ struct SlotInstance {
     settings: HashMap<String, Value>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StitchedPairInfo {
+    device_key: String,
+    left_dial: usize,
+    right_dial: usize,
+    left_slot: String,
+    right_slot: String,
+    is_left: bool,
+}
+
 struct PluginState {
     plugin_dir: PathBuf,
     data_dir: PathBuf,
@@ -29,6 +41,16 @@ struct PluginState {
     players: Vec<MassPlayer>,
     playlists: Vec<MassPlaylist>,
     slots: HashMap<String, SlotInstance>,
+    /// Reported dial count per device key (4 = Stream Deck +, 6 = Stream Deck + XL).
+    device_dial_counts: HashMap<String, usize>,
+    /// Active 3-second TouchPulse-style Volume Bar HUD expiration per device key.
+    stitch_vol_hud_until: HashMap<String, Instant>,
+    /// Track whether the Volume HUD was active on the last rendered frame (for clean auto-hide).
+    stitch_vol_hud_was_active: HashMap<String, bool>,
+    /// Debounce timer for stitched left-dial prev/next skips per device key.
+    stitch_last_track_skip: HashMap<String, Instant>,
+    /// Deduplication signature for last emitted stitched 2-dial frame per device key.
+    last_stitched_frame_sig: HashMap<String, String>,
     /// Global active default player chosen via `PlayerSelectorAction` (persisted in `config.json`).
     selected_player_id: Option<String>,
     /// Session cache of `playlist.uri -> track_count` fetched lazily for Playlist dials.
@@ -67,6 +89,84 @@ impl PluginState {
             .iter()
             .find(|p| p.player_id == sid)
             .map(|p| p.name.clone())
+    }
+
+    fn dial_count_for(&self, device_key: &str) -> usize {
+        self.device_dial_counts.get(device_key).copied().unwrap_or(4)
+    }
+
+    /// Returns `Some((left_dial, right_dial))` if `slot` sits on either middle dial of its device.
+    fn middle_pair_for_slot(&self, slot: &str) -> Option<(String, usize, usize, usize)> {
+        let (dev_key, dial_idx) = split_device_and_dial(slot)?;
+        let (left_d, right_d) = middle_dial_pair(self.dial_count_for(&dev_key))?;
+        if dial_idx == left_d || dial_idx == right_d {
+            Some((dev_key, dial_idx, left_d, right_d))
+        } else {
+            None
+        }
+    }
+
+    /// Returns active stitched pair info when both middle dials hold `NowPlayingAction`
+    /// with `auto_dial_stitch` enabled (defaults to `true`).
+    fn stitched_now_playing_for(&self, slot: &str) -> Option<StitchedPairInfo> {
+        let (dev_key, dial_idx, left_d, right_d) = self.middle_pair_for_slot(slot)?;
+        let left_slot = compose_dial_slot(&dev_key, left_d);
+        let right_slot = compose_dial_slot(&dev_key, right_d);
+        let left_inst = self.slots.get(&left_slot)?;
+        let right_inst = self.slots.get(&right_slot)?;
+        if action_stem(&left_inst.action_id) != "NowPlayingAction"
+            || action_stem(&right_inst.action_id) != "NowPlayingAction"
+        {
+            return None;
+        }
+        if !setting_bool(&left_inst.settings, "auto_dial_stitch", true)
+            || !setting_bool(&right_inst.settings, "auto_dial_stitch", true)
+        {
+            return None;
+        }
+        Some(StitchedPairInfo {
+            device_key: dev_key,
+            left_dial: left_d,
+            right_dial: right_d,
+            left_slot,
+            right_slot,
+            is_left: dial_idx == left_d,
+        })
+    }
+
+    /// Returns the sibling middle-dial slot if `slot` is a middle dial (even if currently unstitched).
+    fn middle_sibling_slot(&self, slot: &str) -> Option<String> {
+        let (dev_key, dial_idx, left_d, right_d) = self.middle_pair_for_slot(slot)?;
+        let other = if dial_idx == left_d { right_d } else { left_d };
+        Some(compose_dial_slot(&dev_key, other))
+    }
+
+    fn is_stitch_vol_hud_active(&self, device_key: &str) -> bool {
+        self.stitch_vol_hud_until
+            .get(device_key)
+            .map(|until| Instant::now() < *until)
+            .unwrap_or(false)
+    }
+
+    fn arm_stitch_vol_hud(&mut self, device_key: &str) {
+        self.stitch_vol_hud_until.insert(
+            device_key.to_string(),
+            Instant::now() + Duration::from_secs(3),
+        );
+        self.last_stitched_frame_sig.remove(device_key);
+    }
+
+    fn all_active_stitched_pairs(&self) -> Vec<StitchedPairInfo> {
+        let mut seen_devices: HashSet<String> = HashSet::new();
+        let mut pairs = Vec::new();
+        for slot in self.slots.keys() {
+            if let Some(pair) = self.stitched_now_playing_for(slot) {
+                if seen_devices.insert(pair.device_key.clone()) {
+                    pairs.push(pair);
+                }
+            }
+        }
+        pairs
     }
 
     fn build_action_metas(&self) -> Vec<BridgeActionMeta> {
@@ -173,6 +273,134 @@ impl PluginState {
             return rows;
         }
 
+        // Dedicated Inspector layout for Stitched 2-Dial Now Playing (Master & Partner)
+        if stem == "NowPlayingAction" && on_dial {
+            if let Some(pair) = self.stitched_now_playing_for(slot) {
+                if !pair.is_left {
+                    let mut banner = BridgeConfigRow::new(
+                        10,
+                        "CalloutRow",
+                        "Stitched 2-Dial Media Player",
+                    );
+                    banner.subtitle = format!(
+                        "Stitched with Dial {} · Controls Volume & Mute. Manage display settings on the master dial.",
+                        pair.left_dial + 1
+                    );
+                    banner.button_icon = "audio-volume-high-symbolic".into();
+                    banner.button_label = "Select Master Dial".into();
+                    rows.push(banner);
+
+                    let mut stitch_row =
+                        BridgeConfigRow::new(6, "SwitchRow", "Auto-Stitch Middle Dials");
+                    stitch_row.subtitle = format!(
+                        "Combine Dial {} & Dial {} into a unified 400×100 player + volume control",
+                        pair.left_dial + 1,
+                        pair.right_dial + 1
+                    );
+                    stitch_row.active = setting_bool(&inst.settings, "auto_dial_stitch", true);
+                    rows.push(stitch_row);
+                    return rows;
+                }
+
+                // Master (Left) Dial Settings
+                let mut banner = BridgeConfigRow::new(
+                    10,
+                    "CalloutRow",
+                    "Stitched 2-Dial Media Player · Master",
+                );
+                banner.subtitle = format!(
+                    "Dial {} = Prev/Next & Play/Pause · Dial {} = Volume & Mute",
+                    pair.left_dial + 1,
+                    pair.right_dial + 1
+                );
+                banner.button_icon = "multimedia-player-symbolic".into();
+                rows.push(banner);
+
+                let mut stitch_row =
+                    BridgeConfigRow::new(6, "SwitchRow", "Auto-Stitch Middle Dials");
+                stitch_row.subtitle = format!(
+                    "Combine Dial {} & Dial {} into a unified 400×100 player + volume control",
+                    pair.left_dial + 1,
+                    pair.right_dial + 1
+                );
+                stitch_row.active = setting_bool(&inst.settings, "auto_dial_stitch", true);
+                rows.push(stitch_row);
+
+                // Row 0: Target Player
+                let current_pid = inst
+                    .settings
+                    .get("player_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let mut player_row = BridgeConfigRow::new(0, "ComboRow", "Target Player");
+                player_row.subtitle =
+                    "Choose a specific player or Auto to follow Select Player / active playback"
+                        .into();
+                if self.players.is_empty() {
+                    player_row.options = vec!["Auto (No players loaded yet)".into()];
+                    player_row.selected = 0;
+                } else {
+                    let auto_lbl = match self.selected_player_name() {
+                        Some(name) => format!("Auto (Active: {name})"),
+                        None => "Auto (Active / First Player)".to_string(),
+                    };
+                    let mut opts = vec![auto_lbl];
+                    let mut sel = 0usize;
+                    for (i, p) in self.players.iter().enumerate() {
+                        opts.push(p.name.clone());
+                        if !current_pid.is_empty() && p.player_id == current_pid {
+                            sel = i + 1;
+                        }
+                    }
+                    player_row.options = opts;
+                    player_row.selected = sel;
+                }
+                rows.push(player_row);
+
+                let album_bg = setting_bool(&inst.settings, "stitch_album_backdrop", false);
+                let mut bg_row = BridgeConfigRow::new(11, "SwitchRow", "Album Art Backdrop");
+                bg_row.subtitle =
+                    "Fill the 400×100 card with blurred album artwork instead of Split Cover"
+                        .into();
+                bg_row.active = album_bg;
+                rows.push(bg_row);
+
+                let mut op_row = BridgeConfigRow::new(20, "SpinRow", "Background Opacity (%)");
+                op_row.subtitle =
+                    "0% = transparent over touchstrip wallpaper · 100% = solid card".into();
+                op_row.min = 0.0;
+                op_row.max = 100.0;
+                op_row.step = 5.0;
+                op_row.value = setting_f64(&inst.settings, "stitch_bg_opacity", 100.0)
+                    .clamp(0.0, 100.0);
+                op_row.visible = !album_bg;
+                rows.push(op_row);
+
+                let mut prog_row = BridgeConfigRow::new(3, "SwitchRow", "Show Progress Bar");
+                prog_row.active = setting_bool(&inst.settings, "show_progress", true);
+                rows.push(prog_row);
+
+                let step_val = setting_f64(&inst.settings, "volume_step", 5.0).clamp(1.0, 20.0);
+                let mut step_row = BridgeConfigRow::new(1, "SpinRow", "Dial Volume Step (%)");
+                step_row.subtitle = "Percentage change per rotary dial click on Volume dial".into();
+                step_row.min = 1.0;
+                step_row.max = 20.0;
+                step_row.step = 1.0;
+                step_row.value = step_val;
+                rows.push(step_row);
+
+                let mut accent_row = BridgeConfigRow::new(4, "ColorRow", "Accent Color");
+                accent_row.color = setting_str(&inst.settings, "accent_color", "#9146ff");
+                rows.push(accent_row);
+
+                let mut refresh_row = BridgeConfigRow::new(2, "ButtonRow", "Refresh Players");
+                refresh_row.subtitle = format!("{} player(s) discovered", self.players.len());
+                refresh_row.button_label = "Refresh".into();
+                rows.push(refresh_row);
+                return rows;
+            }
+        }
+
         let current_pid = inst
             .settings
             .get("player_id")
@@ -222,6 +450,20 @@ impl PluginState {
                 step_row.step = 1.0;
                 step_row.value = step_val;
                 rows.push(step_row);
+
+                if stem == "NowPlayingAction" && on_dial {
+                    if let Some((_, _, left_d, right_d)) = self.middle_pair_for_slot(slot) {
+                        let mut stitch_row =
+                            BridgeConfigRow::new(6, "SwitchRow", "Auto-Stitch Middle Dials");
+                        stitch_row.subtitle = format!(
+                            "Place Now Playing on both Dial {} & Dial {} to combine into a wide player + volume control",
+                            left_d + 1,
+                            right_d + 1
+                        );
+                        stitch_row.active = setting_bool(&inst.settings, "auto_dial_stitch", true);
+                        rows.push(stitch_row);
+                    }
+                }
 
                 let mut refresh_row = BridgeConfigRow::new(2, "ButtonRow", "Refresh Players");
                 refresh_row.subtitle = format!("{} player(s) discovered", self.players.len());
@@ -355,6 +597,197 @@ fn is_dial_slot(slot: &str) -> bool {
     base.starts_with("dial_")
 }
 
+fn split_device_and_dial(slot: &str) -> Option<(String, usize)> {
+    let (dev_key, base) = match slot.rsplit_once("::") {
+        Some((dk, b)) => (dk.to_string(), b),
+        None => (String::new(), slot),
+    };
+    let idx = base.strip_prefix("dial_")?.parse::<usize>().ok()?;
+    Some((dev_key, idx))
+}
+
+fn compose_dial_slot(device_key: &str, dial_idx: usize) -> String {
+    if device_key.is_empty() {
+        format!("dial_{dial_idx}")
+    } else {
+        format!("{device_key}::dial_{dial_idx}")
+    }
+}
+
+/// Computes the two center dial indices for any Stream Deck + / + XL touch strip:
+/// 4 dials -> `(1, 2)` (Dial 2 & Dial 3); 6 dials -> `(2, 3)` (Dial 3 & Dial 4).
+fn middle_dial_pair(dial_count: usize) -> Option<(usize, usize)> {
+    if dial_count < 2 {
+        return None;
+    }
+    let right = dial_count / 2;
+    let left = right.checked_sub(1)?;
+    Some((left, right))
+}
+
+fn setting_bool(settings: &HashMap<String, Value>, key: &str, default: bool) -> bool {
+    settings.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn setting_f64(settings: &HashMap<String, Value>, key: &str, default: f64) -> f64 {
+    settings.get(key).and_then(|v| v.as_f64()).unwrap_or(default)
+}
+
+fn setting_str(settings: &HashMap<String, Value>, key: &str, default: &str) -> String {
+    settings
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default)
+        .to_string()
+}
+
+fn emit_config_rows_for_slots(state: &PluginState, emitter: &HostEmitter, slots: &[String]) {
+    for s in slots {
+        if let Some(inst) = state.slots.get(s) {
+            let rows = state.build_action_config_rows(s, inst);
+            emitter.emit(&BridgeEvent::ActionConfigRows {
+                slot: s.clone(),
+                rows,
+            });
+        }
+    }
+}
+
+async fn render_stitched_pair(
+    state: Arc<Mutex<PluginState>>,
+    emitter: &HostEmitter,
+    pair: &StitchedPairInfo,
+    force: bool,
+) {
+    let snapshot = {
+        let mut g = state.lock().await;
+        // Re-verify the pair is still stitched (handles rapid teardown/page switches cleanly)
+        if g.stitched_now_playing_for(&pair.left_slot).is_none() {
+            return;
+        }
+        let Some(master_inst) = g.slots.get(&pair.left_slot).cloned() else {
+            return;
+        };
+        let player = g.resolve_player(&master_inst.settings).cloned();
+        let client = g.client.clone();
+        let vol_hud_active = g.is_stitch_vol_hud_active(&pair.device_key);
+        g.stitch_vol_hud_was_active
+            .insert(pair.device_key.clone(), vol_hud_active);
+        let album_backdrop = setting_bool(&master_inst.settings, "stitch_album_backdrop", false);
+        let bg_opacity = setting_f64(&master_inst.settings, "stitch_bg_opacity", 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        let show_progress = setting_bool(&master_inst.settings, "show_progress", true);
+        let accent_color = setting_str(&master_inst.settings, "accent_color", "#9146ff");
+        (
+            player,
+            client,
+            vol_hud_active,
+            album_backdrop,
+            bg_opacity,
+            show_progress,
+            accent_color,
+        )
+    };
+
+    let (
+        player_opt,
+        client,
+        vol_hud_active,
+        album_backdrop,
+        bg_opacity,
+        show_progress,
+        accent_color,
+    ) = snapshot;
+
+    let p = player_opt.unwrap_or_else(|| MassPlayer {
+        name: "Music Assistant".into(),
+        state: "idle".into(),
+        volume_level: 0,
+        ..Default::default()
+    });
+
+    let cover = match p.media_image_url.as_deref() {
+        Some(url) => client.download_artwork(url).await,
+        None => None,
+    };
+
+    let elapsed_secs = p.estimated_elapsed_secs();
+    let elapsed_int = elapsed_secs.map(|e| e.floor() as i64).unwrap_or(-1);
+    let dur_int = p.media_duration.map(|d| d.floor() as i64).unwrap_or(-1);
+
+    let sig = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}",
+        pair.left_slot,
+        pair.right_slot,
+        p.name,
+        p.state,
+        p.media_title,
+        p.media_artist,
+        p.media_album,
+        p.volume_level,
+        p.volume_muted,
+        elapsed_int,
+        dur_int,
+        cover,
+        vol_hud_active,
+        album_backdrop,
+        bg_opacity,
+        show_progress,
+        accent_color,
+    );
+
+    {
+        let mut g = state.lock().await;
+        if g.stitched_now_playing_for(&pair.left_slot).is_none() {
+            return;
+        }
+        if !force
+            && g.last_stitched_frame_sig
+                .get(&pair.device_key)
+                .map(|prev| prev == &sig)
+                .unwrap_or(false)
+        {
+            return;
+        }
+        g.last_stitched_frame_sig
+            .insert(pair.device_key.clone(), sig);
+    }
+
+    let params = render::StitchedNowPlayingParams {
+        player_name: &p.name,
+        title: &p.media_title,
+        artist: &p.media_artist,
+        album: &p.media_album,
+        state: &p.state,
+        volume: p.volume_level,
+        muted: p.volume_muted,
+        elapsed_secs,
+        duration_secs: p.media_duration,
+        cover_path: cover.as_deref(),
+        album_backdrop,
+        bg_opacity,
+        show_progress,
+        accent_color: &accent_color,
+        vol_hud_active,
+    };
+
+    let full = render::render_stitched_now_playing_image(&params);
+    let (left_img, right_img) = render::split_stitched_halves(&full);
+    if let (Some(left_png), Some(right_png)) = (
+        render::encode_rgba_to_png(&left_img),
+        render::encode_rgba_to_png(&right_img),
+    ) {
+        emitter.set_frame_png(&pair.left_slot, &left_png);
+        emitter.set_frame_png(&pair.right_slot, &right_png);
+        if force {
+            emitter.set_label(&pair.left_slot, "bottom", "", None);
+            emitter.set_label(&pair.right_slot, "bottom", "", None);
+        }
+    }
+}
+
 fn spawn_playlist_track_count_fetch(
     state: Arc<Mutex<PluginState>>,
     emitter: HostEmitter,
@@ -391,8 +824,70 @@ fn spawn_playlist_track_count_fetch(
     });
 }
 
+async fn sync_middle_dial_slots(
+    state: Arc<Mutex<PluginState>>,
+    emitter: &HostEmitter,
+    slot: &str,
+    force_stitch: bool,
+) {
+    let (pair_opt, to_render_standalone) = {
+        let mut g = state.lock().await;
+        if let Some((dev_key, _)) = split_device_and_dial(slot) {
+            g.last_stitched_frame_sig.remove(&dev_key);
+        }
+        let sibling = g.middle_sibling_slot(slot);
+        let mut cfg_slots = Vec::with_capacity(2);
+        if g.slots.contains_key(slot) {
+            cfg_slots.push(slot.to_string());
+        }
+        if let Some(ref sib) = sibling {
+            if g.slots.contains_key(sib) {
+                cfg_slots.push(sib.clone());
+            }
+        }
+        emit_config_rows_for_slots(&g, emitter, &cfg_slots);
+
+        if let Some(pair) = g
+            .stitched_now_playing_for(slot)
+            .or_else(|| sibling.as_deref().and_then(|s| g.stitched_now_playing_for(s)))
+        {
+            (Some(pair), Vec::new())
+        } else {
+            let mut standalone = Vec::new();
+            if g.slots.contains_key(slot) {
+                standalone.push(slot.to_string());
+            }
+            if let Some(sib) = sibling {
+                if g.slots
+                    .get(&sib)
+                    .map(|i| action_stem(&i.action_id) == "NowPlayingAction")
+                    .unwrap_or(false)
+                {
+                    standalone.push(sib);
+                }
+            }
+            (None, standalone)
+        }
+    };
+
+    if let Some(pair) = pair_opt {
+        render_stitched_pair(state, emitter, &pair, force_stitch).await;
+    } else {
+        for s in to_render_standalone {
+            render_slot(state.clone(), emitter, &s).await;
+        }
+    }
+}
+
 async fn render_slot(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slot: &str) {
     let on_dial = is_dial_slot(slot);
+    if on_dial {
+        let stitched_opt = state.lock().await.stitched_now_playing_for(slot);
+        if let Some(pair) = stitched_opt {
+            render_stitched_pair(state, emitter, &pair, false).await;
+            return;
+        }
+    }
     let snapshot = {
         let mut guard = state.lock().await;
         let Some(inst) = guard.slots.get(slot).cloned() else {
@@ -815,10 +1310,48 @@ async fn render_slot(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slot
 }
 
 async fn render_all_slots(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter) {
-    let slots: Vec<String> = state.lock().await.slots.keys().cloned().collect();
-    for s in slots {
+    let (stitched_pairs, other_slots) = {
+        let g = state.lock().await;
+        let pairs = g.all_active_stitched_pairs();
+        let mut stitched_slots: HashSet<String> = HashSet::new();
+        for p in &pairs {
+            stitched_slots.insert(p.left_slot.clone());
+            stitched_slots.insert(p.right_slot.clone());
+        }
+        let others: Vec<String> = g
+            .slots
+            .keys()
+            .filter(|s| !stitched_slots.contains(*s))
+            .cloned()
+            .collect();
+        (pairs, others)
+    };
+    for pair in stitched_pairs {
+        render_stitched_pair(state.clone(), emitter, &pair, false).await;
+    }
+    for s in other_slots {
         render_slot(state.clone(), emitter, &s).await;
     }
+}
+
+fn generate_sample_preview_cover(out_dir: &Path) -> Option<PathBuf> {
+    let mut cover = image::RgbaImage::new(256, 256);
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            let fx = x as f32 / 255.0;
+            let fy = y as f32 / 255.0;
+            let dx = fx - 0.35;
+            let dy = fy - 0.35;
+            let glow = (1.0 - (dx * dx + dy * dy).sqrt() * 1.45).clamp(0.0, 1.0);
+            let r = (36.0 + 185.0 * fx + 60.0 * glow).clamp(0.0, 255.0) as u8;
+            let g = (28.0 + 95.0 * (1.0 - fy) + 95.0 * glow).clamp(0.0, 255.0) as u8;
+            let b = (115.0 + 130.0 * fy + 40.0 * (1.0 - fx)).clamp(0.0, 255.0) as u8;
+            cover.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+        }
+    }
+    let path = out_dir.join("_sample_cover.png");
+    cover.save(&path).ok()?;
+    Some(path)
 }
 
 #[tokio::main]
@@ -831,7 +1364,8 @@ async fn main() {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp/mass_previews"));
         let _ = std::fs::create_dir_all(&out_dir);
-        let cards: [(&str, image::RgbaImage); 7] = [
+        let sample_cover = generate_sample_preview_cover(&out_dir);
+        let cards: Vec<(&str, image::RgbaImage)> = vec![
             (
                 "dial_now_playing",
                 render::render_now_playing_dial_image(
@@ -841,8 +1375,108 @@ async fn main() {
                     "playing",
                     72,
                     false,
-                    None,
+                    sample_cover.as_deref(),
                 ),
+            ),
+            (
+                "stitched_playing",
+                render::render_stitched_now_playing_image(&render::StitchedNowPlayingParams {
+                    player_name: "Living Room",
+                    title: "Livin' Loose",
+                    artist: "George Clanton",
+                    album: "Slide",
+                    state: "playing",
+                    volume: 74,
+                    muted: false,
+                    elapsed_secs: Some(102.0),
+                    duration_secs: Some(243.0),
+                    cover_path: sample_cover.as_deref(),
+                    album_backdrop: false,
+                    bg_opacity: 100,
+                    show_progress: true,
+                    accent_color: "#9146ff",
+                    vol_hud_active: false,
+                }),
+            ),
+            (
+                "stitched_blurred_backdrop",
+                render::render_stitched_now_playing_image(&render::StitchedNowPlayingParams {
+                    player_name: "Living Room",
+                    title: "Livin' Loose",
+                    artist: "George Clanton",
+                    album: "Slide",
+                    state: "playing",
+                    volume: 74,
+                    muted: false,
+                    elapsed_secs: Some(102.0),
+                    duration_secs: Some(243.0),
+                    cover_path: sample_cover.as_deref(),
+                    album_backdrop: true,
+                    bg_opacity: 100,
+                    show_progress: true,
+                    accent_color: "#9146ff",
+                    vol_hud_active: false,
+                }),
+            ),
+            (
+                "stitched_volume_hud",
+                render::render_stitched_now_playing_image(&render::StitchedNowPlayingParams {
+                    player_name: "Living Room",
+                    title: "Livin' Loose",
+                    artist: "George Clanton",
+                    album: "Slide",
+                    state: "playing",
+                    volume: 74,
+                    muted: false,
+                    elapsed_secs: Some(102.0),
+                    duration_secs: Some(243.0),
+                    cover_path: sample_cover.as_deref(),
+                    album_backdrop: false,
+                    bg_opacity: 100,
+                    show_progress: true,
+                    accent_color: "#9146ff",
+                    vol_hud_active: true,
+                }),
+            ),
+            (
+                "stitched_muted_hud",
+                render::render_stitched_now_playing_image(&render::StitchedNowPlayingParams {
+                    player_name: "Living Room",
+                    title: "Livin' Loose",
+                    artist: "George Clanton",
+                    album: "Slide",
+                    state: "playing",
+                    volume: 74,
+                    muted: true,
+                    elapsed_secs: Some(102.0),
+                    duration_secs: Some(243.0),
+                    cover_path: sample_cover.as_deref(),
+                    album_backdrop: false,
+                    bg_opacity: 100,
+                    show_progress: true,
+                    accent_color: "#9146ff",
+                    vol_hud_active: true,
+                }),
+            ),
+            (
+                "stitched_transparent",
+                render::render_stitched_now_playing_image(&render::StitchedNowPlayingParams {
+                    player_name: "Living Room",
+                    title: "Livin' Loose",
+                    artist: "George Clanton",
+                    album: "Slide",
+                    state: "playing",
+                    volume: 74,
+                    muted: false,
+                    elapsed_secs: Some(102.0),
+                    duration_secs: Some(243.0),
+                    cover_path: sample_cover.as_deref(),
+                    album_backdrop: false,
+                    bg_opacity: 0,
+                    show_progress: true,
+                    accent_color: "#9146ff",
+                    vol_hud_active: false,
+                }),
             ),
             (
                 "dial_volume",
@@ -941,6 +1575,11 @@ async fn main() {
         players: Vec::new(),
         playlists: Vec::new(),
         slots: HashMap::new(),
+        device_dial_counts: HashMap::new(),
+        stitch_vol_hud_until: HashMap::new(),
+        stitch_vol_hud_was_active: HashMap::new(),
+        stitch_last_track_skip: HashMap::new(),
+        last_stitched_frame_sig: HashMap::new(),
         selected_player_id: initial_selected_player,
         playlist_track_counts: HashMap::new(),
         playlist_track_fetches_in_flight: HashSet::new(),
@@ -960,32 +1599,103 @@ async fn main() {
         let ws_client = client.clone();
         tokio::spawn(async move {
             ws_client
-                .run_ws_loop(move |updated_players, replace_all| {
+                .run_ws_loop(move |ws_update| {
                     let st = ws_state.clone();
                     let em = ws_emitter.clone();
                     tokio::spawn(async move {
-                        {
-                            let mut guard = st.lock().await;
-                            if replace_all {
+                        let only_stitched_timing = match ws_update {
+                            MassWsUpdate::ReplaceAll(updated_players) => {
+                                let mut guard = st.lock().await;
                                 guard.players = updated_players;
-                            } else {
-                                for up in updated_players {
-                                    if let Some(ex) = guard
-                                        .players
-                                        .iter_mut()
-                                        .find(|p| p.player_id == up.player_id)
-                                    {
-                                        *ex = up;
-                                    } else {
-                                        guard.players.push(up);
-                                    }
-                                }
+                                false
                             }
+                            MassWsUpdate::UpsertPlayer(mut up) => {
+                                let mut guard = st.lock().await;
+                                if let Some(ex) = guard
+                                    .players
+                                    .iter_mut()
+                                    .find(|p| p.player_id == up.player_id)
+                                {
+                                    // Preserve queue-hydrated timing when partial `player_updated` omits it
+                                    if up.media_title == ex.media_title
+                                        && up.media_artist == ex.media_artist
+                                    {
+                                        if up.media_duration.is_none() {
+                                            up.media_duration = ex.media_duration;
+                                        }
+                                        if up.media_elapsed.is_none() {
+                                            up.media_elapsed = ex.estimated_elapsed_secs();
+                                            up.media_elapsed_updated_at = Some(Instant::now());
+                                        }
+                                    }
+                                    *ex = up;
+                                } else {
+                                    guard.players.push(up);
+                                }
+                                false
+                            }
+                            MassWsUpdate::QueueElapsed { player_id, elapsed } => {
+                                let mut guard = st.lock().await;
+                                if let Some(p) = guard
+                                    .players
+                                    .iter_mut()
+                                    .find(|p| p.player_id == player_id)
+                                {
+                                    p.media_elapsed = Some(elapsed);
+                                    p.media_elapsed_updated_at = Some(Instant::now());
+                                }
+                                true
+                            }
+                        };
+                        if only_stitched_timing {
+                            let pairs = st.lock().await.all_active_stitched_pairs();
+                            for pair in pairs {
+                                render_stitched_pair(st.clone(), &em, &pair, false).await;
+                            }
+                        } else {
+                            render_all_slots(st, &em).await;
                         }
-                        render_all_slots(st, &em).await;
                     });
                 })
                 .await;
+        });
+    }
+
+    // Lightweight 500ms ticker for stitched progress bars and 3-second Volume HUD auto-hide
+    {
+        let tick_state = state.clone();
+        let tick_emitter = emitter.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                interval.tick().await;
+                let pairs_to_tick: Vec<StitchedPairInfo> = {
+                    let g = tick_state.lock().await;
+                    let pairs = g.all_active_stitched_pairs();
+                    pairs
+                        .into_iter()
+                        .filter(|pair| {
+                            let hud_now = g.is_stitch_vol_hud_active(&pair.device_key);
+                            let hud_prev = g
+                                .stitch_vol_hud_was_active
+                                .get(&pair.device_key)
+                                .copied()
+                                .unwrap_or(false);
+                            if hud_now || hud_prev {
+                                return true;
+                            }
+                            g.slots
+                                .get(&pair.left_slot)
+                                .and_then(|inst| g.resolve_player(&inst.settings))
+                                .map(|p| p.state == "playing")
+                                .unwrap_or(false)
+                        })
+                        .collect()
+                };
+                for pair in pairs_to_tick {
+                    render_stitched_pair(tick_state.clone(), &tick_emitter, &pair, false).await;
+                }
+            }
         });
     }
 
@@ -1036,16 +1746,26 @@ async fn main() {
                 if let (Some(slot), Some(action_id)) = (cmd.slot, cmd.action_id) {
                     let settings = cmd.settings.unwrap_or_default();
                     let is_playlist = action_stem(&action_id) == "PlaylistAction";
-                    {
+                    let is_middle_np = {
                         let mut guard = state.lock().await;
+                        if let (Some((dev_key, _)), Some(dc)) =
+                            (split_device_and_dial(&slot), cmd.dial_count)
+                        {
+                            if dc >= 2 {
+                                guard.device_dial_counts.insert(dev_key.clone(), dc);
+                            }
+                            guard.last_stitched_frame_sig.remove(&dev_key);
+                        }
                         guard.slots.insert(
                             slot.clone(),
                             SlotInstance {
-                                action_id,
+                                action_id: action_id.clone(),
                                 settings,
                             },
                         );
-                    }
+                        action_stem(&action_id) == "NowPlayingAction"
+                            && guard.middle_pair_for_slot(&slot).is_some()
+                    };
                     let st = state.clone();
                     let em = emitter.clone();
                     tokio::spawn(async move {
@@ -1066,33 +1786,61 @@ async fn main() {
                                 }
                             }
                         }
-                        if let Some(rows) = {
-                            let g = st.lock().await;
-                            g.slots
-                                .get(&slot)
-                                .map(|inst| g.build_action_config_rows(&slot, inst))
-                        } {
-                            em.emit(&BridgeEvent::ActionConfigRows {
-                                slot: slot.clone(),
-                                rows,
-                            });
+                        if is_middle_np {
+                            // Synchronize both middle dials (config rows + atomic stitched frame) so page switches never flash standalone
+                            sync_middle_dial_slots(st, &em, &slot, true).await;
+                        } else {
+                            if let Some(rows) = {
+                                let g = st.lock().await;
+                                g.slots
+                                    .get(&slot)
+                                    .map(|inst| g.build_action_config_rows(&slot, inst))
+                            } {
+                                em.emit(&BridgeEvent::ActionConfigRows {
+                                    slot: slot.clone(),
+                                    rows,
+                                });
+                            }
+                            render_slot(st, &em, &slot).await;
                         }
-                        render_slot(st, &em, &slot).await;
                     });
                 }
             }
             "destroy_action" => {
                 if let Some(slot) = cmd.slot {
-                    let mut g = state.lock().await;
-                    g.slots.remove(&slot);
-                    g.dial_playlist_index.remove(&slot);
-                    g.dial_playlist_launched_until.remove(&slot);
-                    g.dial_player_index.remove(&slot);
+                    let was_middle_np = {
+                        let mut g = state.lock().await;
+                        let middle = g
+                            .slots
+                            .get(&slot)
+                            .map(|i| action_stem(&i.action_id) == "NowPlayingAction")
+                            .unwrap_or(false)
+                            && g.middle_pair_for_slot(&slot).is_some();
+                        if let Some((dev_key, _)) = split_device_and_dial(&slot) {
+                            g.last_stitched_frame_sig.remove(&dev_key);
+                            g.stitch_vol_hud_until.remove(&dev_key);
+                        }
+                        g.slots.remove(&slot);
+                        g.dial_playlist_index.remove(&slot);
+                        g.dial_playlist_launched_until.remove(&slot);
+                        g.dial_player_index.remove(&slot);
+                        middle
+                    };
+                    if was_middle_np {
+                        let st = state.clone();
+                        let em = emitter.clone();
+                        tokio::spawn(async move {
+                            sync_middle_dial_slots(st, &em, &slot, true).await;
+                        });
+                    }
                 }
             }
             "clear_all_actions" => {
                 let mut g = state.lock().await;
                 g.slots.clear();
+                g.last_stitched_frame_sig.clear();
+                g.stitch_vol_hud_until.clear();
+                g.stitch_vol_hud_was_active.clear();
                 g.dial_playlist_index.clear();
                 g.dial_playlist_launched_until.clear();
                 g.dial_player_index.clear();
@@ -1102,6 +1850,9 @@ async fn main() {
                     let prefix = format!("{dev_key}::");
                     let mut g = state.lock().await;
                     g.slots.retain(|slot, _| !slot.starts_with(&prefix));
+                    g.last_stitched_frame_sig.remove(&dev_key);
+                    g.stitch_vol_hud_until.remove(&dev_key);
+                    g.stitch_vol_hud_was_active.remove(&dev_key);
                     g.dial_playlist_index
                         .retain(|slot, _| !slot.starts_with(&prefix));
                     g.dial_playlist_launched_until
@@ -1112,16 +1863,27 @@ async fn main() {
             }
             "update_action_settings" => {
                 if let (Some(slot), Some(settings)) = (cmd.slot, cmd.settings) {
-                    {
+                    let is_middle_np = {
                         let mut guard = state.lock().await;
+                        let middle = guard
+                            .slots
+                            .get(&slot)
+                            .map(|i| action_stem(&i.action_id) == "NowPlayingAction")
+                            .unwrap_or(false)
+                            && guard.middle_pair_for_slot(&slot).is_some();
                         if let Some(inst) = guard.slots.get_mut(&slot) {
                             inst.settings = settings;
                         }
-                    }
+                        middle
+                    };
                     let st = state.clone();
                     let em = emitter.clone();
                     tokio::spawn(async move {
-                        render_slot(st, &em, &slot).await;
+                        if is_middle_np {
+                            sync_middle_dial_slots(st, &em, &slot, true).await;
+                        } else {
+                            render_slot(st, &em, &slot).await;
+                        }
                     });
                 }
             }
@@ -1335,10 +2097,11 @@ async fn main() {
                     let st = state.clone();
                     let em = emitter.clone();
                     tokio::spawn(async move {
-                        let (updated_settings, updated_rows) = {
+                        let (updated_settings, is_middle_np) = {
                             let mut guard = st.lock().await;
                             let players_snap = guard.players.clone();
                             let playlists_snap = guard.playlists.clone();
+                            let is_middle = guard.middle_pair_for_slot(&slot).is_some();
                             let Some(inst) = guard.slots.get_mut(&slot) else {
                                 return;
                             };
@@ -1385,22 +2148,75 @@ async fn main() {
                                     }
                                     _ => {}
                                 }
+                            } else if stem == "NowPlayingAction" {
+                                match idx {
+                                    1 => {
+                                        if let Some(val) = cmd.value {
+                                            inst.settings
+                                                .insert("volume_step".into(), json!(val.clamp(1.0, 20.0)));
+                                        }
+                                    }
+                                    3 => {
+                                        if let Some(active) = cmd.active {
+                                            inst.settings
+                                                .insert("show_progress".into(), json!(active));
+                                        }
+                                    }
+                                    4 => {
+                                        if let Some(col) = cmd.color {
+                                            inst.settings.insert("accent_color".into(), json!(col));
+                                        }
+                                    }
+                                    6 => {
+                                        if let Some(active) = cmd.active {
+                                            inst.settings
+                                                .insert("auto_dial_stitch".into(), json!(active));
+                                        }
+                                    }
+                                    11 => {
+                                        if let Some(active) = cmd.active {
+                                            inst.settings.insert(
+                                                "stitch_album_backdrop".into(),
+                                                json!(active),
+                                            );
+                                        }
+                                    }
+                                    20 => {
+                                        if let Some(val) = cmd.value {
+                                            inst.settings.insert(
+                                                "stitch_bg_opacity".into(),
+                                                json!(val.round().clamp(0.0, 100.0) as u64),
+                                            );
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             } else if idx == 1 {
                                 if let Some(val) = cmd.value {
                                     inst.settings.insert("volume_step".into(), json!(val.clamp(1.0, 20.0)));
                                 }
                             }
                             let s_clone = inst.settings.clone();
-                            let inst_copy = inst.clone();
-                            let rows = guard.build_action_config_rows(&slot, &inst_copy);
-                            (s_clone, rows)
+                            (s_clone, stem == "NowPlayingAction" && is_middle)
                         };
                         em.set_settings(&slot, updated_settings);
-                        em.emit(&BridgeEvent::ActionConfigRows {
-                            slot: slot.clone(),
-                            rows: updated_rows,
-                        });
-                        render_slot(st, &em, &slot).await;
+                        if is_middle_np {
+                            sync_middle_dial_slots(st, &em, &slot, true).await;
+                        } else {
+                            let rows_opt = {
+                                let g = st.lock().await;
+                                g.slots
+                                    .get(&slot)
+                                    .map(|inst| g.build_action_config_rows(&slot, inst))
+                            };
+                            if let Some(rows) = rows_opt {
+                                em.emit(&BridgeEvent::ActionConfigRows {
+                                    slot: slot.clone(),
+                                    rows,
+                                });
+                            }
+                            render_slot(st, &em, &slot).await;
+                        }
                     });
                 }
             }
@@ -1410,6 +2226,19 @@ async fn main() {
                     let st = state.clone();
                     let em = emitter.clone();
                     tokio::spawn(async move {
+                        if btn_idx == 10 {
+                            let master_slot = {
+                                let g = st.lock().await;
+                                g.stitched_now_playing_for(&slot)
+                                    .filter(|p| !p.is_left)
+                                    .map(|p| p.left_slot)
+                            };
+                            if let Some(ms) = master_slot {
+                                em.select_slot(&ms);
+                            }
+                            return;
+                        }
+
                         let is_player_reset = {
                             let g = st.lock().await;
                             g.slots
@@ -1506,6 +2335,43 @@ async fn main() {
 
 async fn handle_press(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slot: &str) {
     let on_dial = is_dial_slot(slot);
+    // Stitched 2-Dial Now Playing press: Left = Play/Pause, Right = Mute/Unmute + 3s Volume HUD
+    if on_dial {
+        let stitched_ctx = {
+            let g = state.lock().await;
+            g.stitched_now_playing_for(slot).map(|pair| {
+                let master_settings = g.slots.get(&pair.left_slot).map(|i| &i.settings);
+                let player = master_settings.and_then(|s| g.resolve_player(s).cloned());
+                (pair, g.client.clone(), player)
+            })
+        };
+        if let Some((pair, client, player_opt)) = stitched_ctx {
+            let Some(player) = player_opt else {
+                emitter.show_error(slot, 1);
+                return;
+            };
+            if pair.is_left {
+                if client.player_command(&player.player_id, "play_pause").await.is_err() {
+                    emitter.show_error(slot, 1);
+                }
+            } else {
+                let new_muted = !player.volume_muted;
+                {
+                    let mut g = state.lock().await;
+                    if let Some(p) = g.players.iter_mut().find(|p| p.player_id == player.player_id) {
+                        p.volume_muted = new_muted;
+                    }
+                    g.arm_stitch_vol_hud(&pair.device_key);
+                }
+                render_stitched_pair(state.clone(), emitter, &pair, true).await;
+                if client.set_mute(&player.player_id, new_muted).await.is_err() {
+                    emitter.show_error(slot, 1);
+                }
+            }
+            return;
+        }
+    }
+
     let ctx = {
         let g = state.lock().await;
         let Some(inst) = g.slots.get(slot).cloned() else {
@@ -1743,6 +2609,59 @@ async fn handle_dial_turn(
         return;
     }
 
+    // Stitched 2-Dial Now Playing turn:
+    // Left dial = Prev/Next track (300ms debounced); Right dial = Volume ± + 3s Volume HUD
+    if is_dial_slot(slot) {
+        let stitched_ctx = {
+            let g = state.lock().await;
+            g.stitched_now_playing_for(slot).map(|pair| {
+                let master_settings = g.slots.get(&pair.left_slot).map(|i| i.settings.clone());
+                let player = master_settings
+                    .as_ref()
+                    .and_then(|s| g.resolve_player(s).cloned());
+                (pair, g.client.clone(), master_settings.unwrap_or_default(), player)
+            })
+        };
+        if let Some((pair, client, master_settings, player_opt)) = stitched_ctx {
+            let Some(player) = player_opt else {
+                return;
+            };
+            if pair.is_left {
+                let allowed = {
+                    let mut g = state.lock().await;
+                    let now = Instant::now();
+                    let ok = g
+                        .stitch_last_track_skip
+                        .get(&pair.device_key)
+                        .map(|prev| now.duration_since(*prev) >= Duration::from_millis(300))
+                        .unwrap_or(true);
+                    if ok {
+                        g.stitch_last_track_skip.insert(pair.device_key.clone(), now);
+                    }
+                    ok
+                };
+                if allowed {
+                    let cmd_name = if delta > 0 { "next" } else { "previous" };
+                    let _ = client.player_command(&player.player_id, cmd_name).await;
+                }
+            } else {
+                let step = setting_f64(&master_settings, "volume_step", 5.0).round() as i32;
+                let new_vol = (player.volume_level as i32 + delta * step).clamp(0, 100) as u8;
+                {
+                    let mut g = state.lock().await;
+                    if let Some(p) = g.players.iter_mut().find(|p| p.player_id == player.player_id) {
+                        p.volume_level = new_vol;
+                        p.volume_muted = false;
+                    }
+                    g.arm_stitch_vol_hud(&pair.device_key);
+                }
+                render_stitched_pair(state.clone(), emitter, &pair, true).await;
+                let _ = client.set_volume(&player.player_id, new_vol).await;
+            }
+            return;
+        }
+    }
+
     let ctx = {
         let g = state.lock().await;
         let Some(inst) = g.slots.get(slot).cloned() else {
@@ -1782,6 +2701,13 @@ async fn handle_touch_tap(
     slot: &str,
     norm_x: f64,
 ) {
+    // On a Stitched 2-Dial Now Playing card, tapping either half mirrors its dial press
+    // (Left half = Play/Pause, Right half = Mute/Unmute + 3s Volume HUD) with zero on-screen button clutter.
+    if is_dial_slot(slot) && state.lock().await.stitched_now_playing_for(slot).is_some() {
+        handle_press(state, emitter, slot).await;
+        return;
+    }
+
     let ctx = {
         let g = state.lock().await;
         let Some(inst) = g.slots.get(slot).cloned() else {
@@ -1893,6 +2819,59 @@ mod tests {
             mass_api::parse_track_count_response(&json!({"total": 42, "items": []})),
             Some(42)
         );
+    }
+
+    #[test]
+    fn middle_dial_pair_and_slot_helpers_match_stream_deck_plus_and_xl() {
+        assert_eq!(middle_dial_pair(4), Some((1, 2)));
+        assert_eq!(middle_dial_pair(6), Some((2, 3)));
+        assert_eq!(middle_dial_pair(1), None);
+
+        assert_eq!(
+            split_device_and_dial("sdplus_123::dial_1"),
+            Some(("sdplus_123".to_string(), 1))
+        );
+        assert_eq!(
+            split_device_and_dial("dial_2"),
+            Some((String::new(), 2))
+        );
+        assert_eq!(split_device_and_dial("sdplus_123::key_0"), None);
+        assert_eq!(compose_dial_slot("sdplus_123", 2), "sdplus_123::dial_2");
+        assert_eq!(compose_dial_slot("", 1), "dial_1");
+    }
+
+    #[test]
+    fn parse_player_extracts_track_duration_and_elapsed_time() {
+        let item = json!({
+            "player_id": "living_room",
+            "display_name": "Living Room",
+            "available": true,
+            "playback_state": "paused",
+            "volume_level": 64,
+            "volume_muted": false,
+            "current_media": {
+                "title": "Livin' Loose",
+                "artist": "George Clanton",
+                "album": "Slide",
+                "duration": 243.0,
+                "elapsed_time": 102.0
+            }
+        });
+        let p = mass_api::parse_player(&item, "http://localhost:8095").unwrap();
+        assert_eq!(p.media_title, "Livin' Loose");
+        assert_eq!(p.media_album, "Slide");
+        assert_eq!(p.media_duration, Some(243.0));
+        assert_eq!(p.media_elapsed, Some(102.0));
+        assert_eq!(p.estimated_elapsed_secs(), Some(102.0));
+    }
+
+    #[test]
+    fn base64_encoder_matches_rfc4648_vectors() {
+        assert_eq!(protocol::encode_base64(b""), "");
+        assert_eq!(protocol::encode_base64(b"f"), "Zg==");
+        assert_eq!(protocol::encode_base64(b"fo"), "Zm8=");
+        assert_eq!(protocol::encode_base64(b"foo"), "Zm9v");
+        assert_eq!(protocol::encode_base64(b"foobar"), "Zm9vYmFy");
     }
 
     #[test]

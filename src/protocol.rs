@@ -129,6 +129,8 @@ pub struct BridgeCommand {
     pub norm_x: Option<f64>,
     #[serde(default)]
     pub norm_y: Option<f64>,
+    #[serde(default)]
+    pub dial_count: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -150,6 +152,19 @@ pub enum BridgeEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         size: Option<f64>,
     },
+    #[serde(rename = "set_frame")]
+    SetFrame {
+        slot: String,
+        data: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        format: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+    },
+    #[serde(rename = "select_slot")]
+    SelectSlot { slot: String },
     #[serde(rename = "set_label")]
     SetLabel {
         slot: String,
@@ -210,6 +225,22 @@ impl HostEmitter {
         });
     }
 
+    pub fn set_frame_png(&self, slot: &str, png_bytes: &[u8]) {
+        self.emit(&BridgeEvent::SetFrame {
+            slot: slot.to_string(),
+            data: encode_base64(png_bytes),
+            format: Some("png".to_string()),
+            width: None,
+            height: None,
+        });
+    }
+
+    pub fn select_slot(&self, slot: &str) {
+        self.emit(&BridgeEvent::SelectSlot {
+            slot: slot.to_string(),
+        });
+    }
+
     pub fn set_label(&self, slot: &str, position: &str, text: &str, font_size: Option<u32>) {
         self.emit(&BridgeEvent::SetLabel {
             slot: slot.to_string(),
@@ -233,4 +264,36 @@ impl HostEmitter {
             duration,
         });
     }
+}
+
+/// Zero-dependency RFC 4648 base64 encoder for volatile `set_frame` PNG payloads.
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for c in chunks.by_ref() {
+        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
 }

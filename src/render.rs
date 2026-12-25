@@ -1,14 +1,21 @@
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use image::{imageops, Rgba, RgbaImage};
+use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Native 2× HiDPI Stream Deck + / + XL dial card resolution (exact 2:1 aspect -> 200x100 hardware).
 pub const DIAL_W: u32 = 400;
 pub const DIAL_H: u32 = 200;
 
+/// Unified 2-dial stitched canvas at 2× HiDPI (exact 4:1 aspect -> 400x100 hardware across two dials).
+pub const STITCH_W: u32 = DIAL_W * 2;
+pub const STITCH_H: u32 = DIAL_H;
+
 static SYSTEM_FONT_STORE: OnceLock<Vec<(Vec<u8>, u32)>> = OnceLock::new();
 static SYSTEM_FONT_REFS: OnceLock<Vec<FontRef<'static>>> = OnceLock::new();
+static BLURRED_COVER_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<RgbaImage>>>> = OnceLock::new();
 
 fn query_fc_match(pattern: &str) -> Option<(String, u32)> {
     let out = std::process::Command::new("fc-match")
@@ -905,6 +912,537 @@ pub fn render_now_playing_dial(
     write_png_atomic(cache_dir, &format!("np_{}", sanitize_slot(slot)), &img)
 }
 
+#[derive(Debug, Clone)]
+pub struct StitchedNowPlayingParams<'a> {
+    pub player_name: &'a str,
+    pub title: &'a str,
+    pub artist: &'a str,
+    pub album: &'a str,
+    pub state: &'a str,
+    pub volume: u8,
+    pub muted: bool,
+    pub elapsed_secs: Option<f64>,
+    pub duration_secs: Option<f64>,
+    pub cover_path: Option<&'a Path>,
+    pub album_backdrop: bool,
+    pub bg_opacity: u8,
+    pub show_progress: bool,
+    pub accent_color: &'a str,
+    pub vol_hud_active: bool,
+}
+
+pub fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&s[0..2], 16),
+            u8::from_str_radix(&s[2..4], 16),
+            u8::from_str_radix(&s[4..6], 16),
+        ) {
+            return (r, g, b);
+        }
+    }
+    (145, 70, 255)
+}
+
+fn format_mm_ss(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let hrs = total / 3600;
+    let mins = (total % 3600) / 60;
+    let s = total % 60;
+    if hrs > 0 {
+        format!("{hrs}:{mins:02}:{s:02}")
+    } else {
+        format!("{mins}:{s:02}")
+    }
+}
+
+fn load_blurred_cover(cover_path: &Path) -> Option<Arc<RgbaImage>> {
+    let cache = BLURRED_COVER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(hit) = g.get(cover_path) {
+            return Some(hit.clone());
+        }
+    }
+    let src = image::open(cover_path).ok()?;
+    let small = src
+        .resize_to_fill(128, 128, imageops::FilterType::Triangle)
+        .to_rgba8();
+    let blurred = Arc::new(imageops::blur(&small, 5.0));
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 12 {
+            g.clear();
+        }
+        g.insert(cover_path.to_path_buf(), blurred.clone());
+    }
+    Some(blurred)
+}
+
+fn composite_blurred_backdrop_rounded(
+    img: &mut RgbaImage,
+    cover_path: &Path,
+    x0: i32,
+    y0: i32,
+    w: u32,
+    h: u32,
+    radius: f32,
+) -> bool {
+    let Some(blurred) = load_blurred_cover(cover_path) else {
+        return false;
+    };
+    let bw = blurred.width().max(1) as f32;
+    let bh = blurred.height().max(1) as f32;
+    let fw = w as f32;
+    let fh = h as f32;
+    let scale = (fw / bw).max(fh / bh);
+    let draw_w = bw * scale;
+    let draw_h = bh * scale;
+    let ox = (fw - draw_w) * 0.5;
+    let oy = (fh - draw_h) * 0.5;
+    let r = radius.min(fw / 2.0).min(fh / 2.0);
+
+    for dy in 0..h {
+        let fy = dy as f32 + 0.5;
+        let cy = if fy < r {
+            r - fy
+        } else if fy > fh - r {
+            fy - (fh - r)
+        } else {
+            0.0
+        };
+        let sy = ((fy - oy) / scale).clamp(0.0, bh - 1.001);
+        let sy0 = sy.floor() as u32;
+        let sy1 = (sy0 + 1).min(blurred.height() - 1);
+        let ty = sy - sy0 as f32;
+
+        for dx in 0..w {
+            let fx = dx as f32 + 0.5;
+            let cx = if fx < r {
+                r - fx
+            } else if fx > fw - r {
+                fx - (fw - r)
+            } else {
+                0.0
+            };
+            let dist = (cx * cx + cy * cy).sqrt();
+            if dist > r + 0.5 {
+                continue;
+            }
+            let cov = (r - dist + 0.5).clamp(0.0, 1.0);
+            let sx = ((fx - ox) / scale).clamp(0.0, bw - 1.001);
+            let sx0 = sx.floor() as u32;
+            let sx1 = (sx0 + 1).min(blurred.width() - 1);
+            let tx = sx - sx0 as f32;
+
+            let p00 = blurred.get_pixel(sx0, sy0).0;
+            let p10 = blurred.get_pixel(sx1, sy0).0;
+            let p01 = blurred.get_pixel(sx0, sy1).0;
+            let p11 = blurred.get_pixel(sx1, sy1).0;
+
+            let mut rgba = [0u8; 4];
+            for ch in 0..4 {
+                let top = p00[ch] as f32 * (1.0 - tx) + p10[ch] as f32 * tx;
+                let bot = p01[ch] as f32 * (1.0 - tx) + p11[ch] as f32 * tx;
+                rgba[ch] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+            }
+            blend_pixel(img, x0 + dx as i32, y0 + dy as i32, Rgba(rgba), cov);
+
+            // Subtle horizontal dark scrim for crisp foreground legibility over any album art
+            let t = fx / fw.max(1.0);
+            let scrim_a = if t <= 0.55 {
+                0.50 + (0.60 - 0.50) * (t / 0.55)
+            } else {
+                0.60 + (0.66 - 0.60) * ((t - 0.55) / 0.45)
+            };
+            blend_pixel(
+                img,
+                x0 + dx as i32,
+                y0 + dy as i32,
+                Rgba([13, 13, 23, (scrim_a * 255.0).round() as u8]),
+                cov,
+            );
+        }
+    }
+    true
+}
+
+/// Renders the unified 800×200 (2× HiDPI -> 400×100 hardware) TouchPulse-inspired Option A
+/// Stitched 2-Dial Now Playing card with large crisp cover art, generous Title + Artist · Album,
+/// compact top-right player/mute pill, inline progress bar with start/end timestamps, optional
+/// Gaussian-blurred Album Art Backdrop, adjustable Background Opacity (0%–100%), and an on-demand
+/// 3-second Volume Bar HUD that replaces the progress bar when turning/pressing the volume dial.
+pub fn render_stitched_now_playing_image(params: &StitchedNowPlayingParams<'_>) -> RgbaImage {
+    let mut img = RgbaImage::from_pixel(STITCH_W, STITCH_H, Rgba([0, 0, 0, 0]));
+    let (ar, ag, ab) = parse_hex_rgb(params.accent_color);
+    let is_playing = params.state == "playing";
+
+    let pad = 4i32;
+    let cw = (STITCH_W as i32) - pad * 2;
+    let ch = (STITCH_H as i32) - pad * 2;
+    let card_r = 20.0f32;
+    let bg_alpha = (params.bg_opacity.min(100) as f32) / 100.0;
+    let use_shadow = params.album_backdrop || bg_alpha < 0.72;
+
+    // 1. Unified 800×200 rounded card background
+    if params.album_backdrop {
+        let drawn_blur = params
+            .cover_path
+            .map(|p| {
+                composite_blurred_backdrop_rounded(
+                    &mut img,
+                    p,
+                    pad,
+                    pad,
+                    cw as u32,
+                    ch as u32,
+                    card_r,
+                )
+            })
+            .unwrap_or(false);
+        if !drawn_blur {
+            fill_rounded_rect(&mut img, pad, pad, cw, ch, card_r, Rgba([22, 22, 30, 240]));
+        }
+    } else if bg_alpha > 0.005 {
+        let a = (bg_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        fill_rounded_rect(&mut img, pad, pad, cw, ch, card_r, Rgba([22, 22, 28, a]));
+    }
+
+    // Outer unified border glow
+    if params.album_backdrop || bg_alpha > 0.005 || is_playing || params.vol_hud_active {
+        let (border_col, border_w) = if params.vol_hud_active && params.muted {
+            (Rgba([239, 68, 68, 204]), 3.0)
+        } else if is_playing || params.vol_hud_active {
+            (Rgba([ar, ag, ab, 168]), 2.8)
+        } else {
+            let a = (0.12 * bg_alpha.max(0.25) * 255.0).round() as u8;
+            (Rgba([255, 255, 255, a]), 2.2)
+        };
+        stroke_rounded_rect(&mut img, pad, pad, cw, ch, card_r, border_w, border_col);
+    }
+
+    // 2. Left Column: Large Crisp 152×152 Square Album Cover (76×76 @ 1×)
+    let art_x = 24i32;
+    let art_y = 24i32;
+    let art_sz = 152u32;
+    let art_r = 16.0f32;
+    let drawn_cover = params
+        .cover_path
+        .map(|p| composite_cover_rounded(&mut img, p, art_x, art_y, art_sz, art_r))
+        .unwrap_or(false);
+    if drawn_cover {
+        stroke_rounded_rect(
+            &mut img,
+            art_x,
+            art_y,
+            art_sz as i32,
+            art_sz as i32,
+            art_r,
+            2.0,
+            Rgba([255, 255, 255, 46]),
+        );
+    } else {
+        fill_rounded_rect(
+            &mut img,
+            art_x,
+            art_y,
+            art_sz as i32,
+            art_sz as i32,
+            art_r,
+            Rgba([ar, ag, ab, 56]),
+        );
+        stroke_rounded_rect(
+            &mut img,
+            art_x,
+            art_y,
+            art_sz as i32,
+            art_sz as i32,
+            art_r,
+            2.0,
+            Rgba([ar, ag, ab, 118]),
+        );
+        draw_music_note_glyph(&mut img, 100.0, 100.0, 68.0, Rgba([240, 240, 255, 242]));
+    }
+
+    // 3. Full-Width Right Area (x = 200..772 -> 572px wide @ 2×)
+    let info_x = 200.0f32;
+    let right_edge = 772.0f32;
+    let info_w = right_edge - info_x;
+    let show_bottom_bar = params.vol_hud_active || params.show_progress;
+
+    // Top-right compact MA Player / Mute pill
+    let mut title_right = right_edge;
+    let badge_label = if !params.player_name.trim().is_empty() {
+        params.player_name.trim()
+    } else if params.muted {
+        "Muted"
+    } else {
+        ""
+    };
+    if !badge_label.is_empty() || params.muted {
+        let pill_h = 32i32;
+        let pill_y = 22i32;
+        let pill_px = 18.5f32;
+        let text_w = measure_text_width(badge_label, pill_px);
+        let pill_w = (text_w + 46.0).clamp(96.0, 210.0).ceil() as i32;
+        let pill_x = (right_edge as i32) - pill_w;
+        title_right = (pill_x as f32) - 16.0;
+
+        let pill_bg = if params.muted {
+            Rgba([239, 68, 68, 62])
+        } else {
+            Rgba([255, 255, 255, 28])
+        };
+        fill_rounded_rect(&mut img, pill_x, pill_y, pill_w, pill_h, pill_h as f32 * 0.5, pill_bg);
+
+        let icon_cy = pill_y as f32 + pill_h as f32 * 0.5;
+        if params.muted {
+            draw_speaker_glyph(
+                &mut img,
+                pill_x as f32 + 18.0,
+                icon_cy,
+                19.0,
+                true,
+                Rgba([248, 113, 113, 255]),
+            );
+        } else {
+            let dot_col = if is_playing {
+                Rgba([ar, ag, ab, 250])
+            } else {
+                Rgba([194, 199, 217, 205])
+            };
+            fill_circle(&mut img, pill_x as f32 + 16.0, icon_cy, 5.5, dot_col);
+        }
+
+        let pill_fg = if params.muted {
+            Rgba([252, 165, 165, 255])
+        } else {
+            Rgba([235, 237, 250, 245])
+        };
+        let _ = draw_text_clipped(
+            &mut img,
+            badge_label,
+            pill_x as f32 + 31.0,
+            pill_y as f32 + 22.5,
+            pill_px,
+            (pill_w as f32 - 40.0).max(36.0),
+            pill_fg,
+        );
+    }
+
+    // Larger Bold Song Title
+    let display_title = if params.title.trim().is_empty() {
+        "Nothing Playing"
+    } else {
+        params.title.trim()
+    };
+    let title_baseline = if show_bottom_bar { 54.0 } else { 86.0 };
+    let title_px = 37.0f32;
+    let title_w = (title_right - info_x).max(160.0);
+    if use_shadow {
+        let _ = draw_text_clipped(
+            &mut img,
+            display_title,
+            info_x,
+            title_baseline + 2.4,
+            title_px,
+            title_w,
+            Rgba([0, 0, 0, 175]),
+        );
+    }
+    let _ = draw_text_clipped(
+        &mut img,
+        display_title,
+        info_x,
+        title_baseline,
+        title_px,
+        title_w,
+        Rgba([255, 255, 255, 255]),
+    );
+
+    // Larger Artist · Album line spanning the full 572px width
+    let artist = params.artist.trim();
+    let album = params.album.trim();
+    let sub_meta = match (!artist.is_empty(), !album.is_empty()) {
+        (true, true) => format!("{artist} · {album}"),
+        (true, false) => artist.to_string(),
+        (false, true) => album.to_string(),
+        (false, false) => String::new(),
+    };
+    if !sub_meta.is_empty() {
+        let sub_baseline = title_baseline + 39.0;
+        let sub_px = 26.5f32;
+        if use_shadow {
+            let _ = draw_text_clipped(
+                &mut img,
+                &sub_meta,
+                info_x,
+                sub_baseline + 2.0,
+                sub_px,
+                info_w,
+                Rgba([0, 0, 0, 165]),
+            );
+        }
+        let _ = draw_text_clipped(
+            &mut img,
+            &sub_meta,
+            info_x,
+            sub_baseline,
+            sub_px,
+            info_w,
+            Rgba([214, 217, 242, 245]),
+        );
+    }
+
+    // 4. Centered Lower Band (bar_cy = 145): On-Demand 3s Volume Bar HUD OR Inline Progress Bar
+    let bar_cy = 145.0f32;
+    if params.vol_hud_active {
+        let spk_cx = info_x + 18.0;
+        let spk_col = if params.muted {
+            Rgba([239, 68, 68, 255])
+        } else {
+            Rgba([248, 250, 255, 255])
+        };
+        draw_speaker_glyph(&mut img, spk_cx, bar_cy, 34.0, params.muted, spk_col);
+
+        let vol_txt = if params.muted {
+            "MUTE".to_string()
+        } else {
+            format!("{}%", params.volume.min(100))
+        };
+        let vol_col = if params.muted {
+            Rgba([248, 113, 113, 255])
+        } else {
+            Rgba([255, 255, 255, 255])
+        };
+        let pct_px = 27.5f32;
+        let pct_baseline = bar_cy + 9.5;
+        if use_shadow {
+            draw_text_right_aligned(
+                &mut img,
+                &vol_txt,
+                right_edge,
+                pct_baseline + 2.0,
+                pct_px,
+                96.0,
+                Rgba([0, 0, 0, 175]),
+            );
+        }
+        draw_text_right_aligned(
+            &mut img,
+            &vol_txt,
+            right_edge,
+            pct_baseline,
+            pct_px,
+            96.0,
+            vol_col,
+        );
+
+        let bar_x = (info_x + 48.0).round() as i32;
+        let bar_end = (right_edge - 98.0).round() as i32;
+        let bar_w = (bar_end - bar_x).max(60);
+        let bar_h = 14i32;
+        let bar_y = (bar_cy - bar_h as f32 * 0.5).round() as i32;
+        fill_rounded_rect(&mut img, bar_x, bar_y, bar_w, bar_h, 7.0, Rgba([255, 255, 255, 48]));
+
+        let frac = (params.volume.min(100) as f32) / 100.0;
+        let fill_w = (bar_w as f32 * frac).round() as i32;
+        let fill_col = if params.muted {
+            Rgba([239, 68, 68, 240])
+        } else {
+            Rgba([ar, ag, ab, 255])
+        };
+        if fill_w > 0 {
+            fill_rounded_rect(&mut img, bar_x, bar_y, fill_w.max(12), bar_h, 7.0, fill_col);
+        }
+        let knob_x = (bar_x as f32 + bar_w as f32 * frac).clamp(bar_x as f32 + 7.0, bar_end as f32 - 7.0);
+        fill_circle(&mut img, knob_x, bar_cy, 10.5, Rgba([255, 255, 255, 255]));
+    } else if params.show_progress {
+        let has_dur = params.duration_secs.map(|d| d > 0.0).unwrap_or(false);
+        let elapsed_str = match params.elapsed_secs {
+            Some(e) => format_mm_ss(e),
+            None => "0:00".to_string(),
+        };
+        let dur_str = match params.duration_secs.filter(|&d| d > 0.0) {
+            Some(d) => format_mm_ss(d),
+            None if is_playing => "LIVE".to_string(),
+            None => "--:--".to_string(),
+        };
+
+        let ts_px = 21.5f32;
+        let ts_baseline = bar_cy + 7.5;
+        let ts_col = Rgba([212, 215, 236, 235]);
+        let left_w = measure_text_width(&elapsed_str, ts_px).max(46.0);
+        let right_w = measure_text_width(&dur_str, ts_px).max(52.0);
+
+        if use_shadow {
+            let _ = draw_text_clipped(
+                &mut img,
+                &elapsed_str,
+                info_x,
+                ts_baseline + 1.8,
+                ts_px,
+                92.0,
+                Rgba([0, 0, 0, 175]),
+            );
+            draw_text_right_aligned(
+                &mut img,
+                &dur_str,
+                right_edge,
+                ts_baseline + 1.8,
+                ts_px,
+                96.0,
+                Rgba([0, 0, 0, 175]),
+            );
+        }
+        let _ = draw_text_clipped(&mut img, &elapsed_str, info_x, ts_baseline, ts_px, 92.0, ts_col);
+        draw_text_right_aligned(&mut img, &dur_str, right_edge, ts_baseline, ts_px, 96.0, ts_col);
+
+        let bar_x = (info_x + left_w + 16.0).round() as i32;
+        let bar_end = (right_edge - right_w - 16.0).round() as i32;
+        let bar_w = (bar_end - bar_x).max(60);
+        let bar_h = 10i32;
+        let bar_y = (bar_cy - bar_h as f32 * 0.5).round() as i32;
+        fill_rounded_rect(&mut img, bar_x, bar_y, bar_w, bar_h, 5.0, Rgba([255, 255, 255, 48]));
+
+        if has_dur {
+            let dur = params.duration_secs.unwrap_or(1.0).max(1.0);
+            let el = params.elapsed_secs.unwrap_or(0.0).clamp(0.0, dur);
+            let frac = (el / dur) as f32;
+            let fill_w = (bar_w as f32 * frac).round() as i32;
+            if fill_w > 0 {
+                fill_rounded_rect(
+                    &mut img,
+                    bar_x,
+                    bar_y,
+                    fill_w.max(10),
+                    bar_h,
+                    5.0,
+                    Rgba([ar, ag, ab, 255]),
+                );
+            }
+            let knob_x = (bar_x as f32 + bar_w as f32 * frac)
+                .clamp(bar_x as f32 + 5.0, bar_end as f32 - 5.0);
+            fill_circle(&mut img, knob_x, bar_cy, 8.0, Rgba([255, 255, 255, 255]));
+        }
+    }
+
+    img
+}
+
+/// Splits a unified 800×200 stitched image into seamless left (400×200) and right (400×200) halves.
+pub fn split_stitched_halves(full: &RgbaImage) -> (RgbaImage, RgbaImage) {
+    let left = imageops::crop_imm(full, 0, 0, DIAL_W, DIAL_H).to_image();
+    let right = imageops::crop_imm(full, DIAL_W, 0, DIAL_W, DIAL_H).to_image();
+    (left, right)
+}
+
+/// Encodes an RGBA image directly to in-memory PNG bytes for zero-disk-I/O `set_frame` updates.
+pub fn encode_rgba_to_png(img: &RgbaImage) -> Option<Vec<u8>> {
+    let mut buf = Cursor::new(Vec::with_capacity(24 * 1024));
+    img.write_to(&mut buf, image::ImageFormat::Png).ok()?;
+    Some(buf.into_inner())
+}
+
 /// Renders a crisp 400x200 (2:1) transparent Stream Deck + Volume / Mute dial card.
 pub fn render_volume_dial_image(player_name: &str, volume: u8, muted: bool) -> RgbaImage {
     let mut img = new_transparent_dial();
@@ -1460,5 +1998,48 @@ mod tests {
         );
         assert_eq!((img.width(), img.height()), (400, 200));
         assert_eq!(img.get_pixel(0, 0)[3], 0);
+    }
+
+    #[test]
+    fn stitched_now_playing_is_800x200_splits_cleanly_and_supports_transparency_and_hud() {
+        let base = StitchedNowPlayingParams {
+            player_name: "Living Room",
+            title: "Livin' Loose",
+            artist: "George Clanton",
+            album: "Slide",
+            state: "playing",
+            volume: 74,
+            muted: false,
+            elapsed_secs: Some(102.0),
+            duration_secs: Some(243.0),
+            cover_path: None,
+            album_backdrop: false,
+            bg_opacity: 100,
+            show_progress: true,
+            accent_color: "#9146ff",
+            vol_hud_active: false,
+        };
+        let full = render_stitched_now_playing_image(&base);
+        assert_eq!((full.width(), full.height()), (800, 200));
+        assert_eq!(full.get_pixel(0, 0)[3], 0);
+        assert_eq!(full.get_pixel(799, 199)[3], 0);
+
+        let (left, right) = split_stitched_halves(&full);
+        assert_eq!((left.width(), left.height()), (400, 200));
+        assert_eq!((right.width(), right.height()), (400, 200));
+        assert!(encode_rgba_to_png(&left).map(|b| !b.is_empty()).unwrap_or(false));
+        assert!(encode_rgba_to_png(&right).map(|b| !b.is_empty()).unwrap_or(false));
+
+        // 0% opacity keeps interior background pixels transparent so wallpaper shines through
+        let mut transparent = base.clone();
+        transparent.bg_opacity = 0;
+        let t_img = render_stitched_now_playing_image(&transparent);
+        assert_eq!(t_img.get_pixel(400, 190)[3], 0);
+
+        // Volume HUD mode renders distinctly from progress bar mode
+        let mut hud = base.clone();
+        hud.vol_hud_active = true;
+        let hud_img = render_stitched_now_playing_image(&hud);
+        assert_ne!(full.as_raw(), hud_img.as_raw());
     }
 }

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -47,6 +47,26 @@ pub struct MassPlayer {
     pub media_artist: String,
     pub media_album: String,
     pub media_image_url: Option<String>,
+    pub media_duration: Option<f64>,
+    pub media_elapsed: Option<f64>,
+    pub media_elapsed_updated_at: Option<Instant>,
+}
+
+impl MassPlayer {
+    /// Estimates current playback position in seconds, advancing live while `state == "playing"`.
+    pub fn estimated_elapsed_secs(&self) -> Option<f64> {
+        let base = self.media_elapsed?;
+        let mut secs = base.max(0.0);
+        if self.state == "playing" {
+            if let Some(updated_at) = self.media_elapsed_updated_at {
+                secs += updated_at.elapsed().as_secs_f64();
+            }
+        }
+        if let Some(dur) = self.media_duration.filter(|&d| d > 0.0) {
+            secs = secs.min(dur);
+        }
+        Some(secs)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,6 +77,13 @@ pub struct MassPlaylist {
     pub name: String,
     pub image_url: Option<String>,
     pub track_count: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub enum MassWsUpdate {
+    ReplaceAll(Vec<MassPlayer>),
+    UpsertPlayer(MassPlayer),
+    QueueElapsed { player_id: String, elapsed: f64 },
 }
 
 #[derive(Clone)]
@@ -283,10 +310,24 @@ impl MassClient {
         let arr = res
             .as_array()
             .ok_or_else(|| "Unexpected response from players/all".to_string())?;
-        Ok(arr
+        let mut players: Vec<MassPlayer> = arr
             .iter()
             .filter_map(|item| parse_player(item, &base))
-            .collect())
+            .collect();
+
+        // Fallback: if any active player lacks duration/elapsed on `players/all`, hydrate from `player_queues/all`.
+        let needs_queue_timing = players.iter().any(|p| {
+            (p.state == "playing" || p.state == "paused")
+                && (p.media_duration.is_none() || p.media_elapsed.is_none())
+        });
+        if needs_queue_timing {
+            if let Ok(q_res) = self.send_command("player_queues/all", json!({}), None).await {
+                if let Some(q_arr) = q_res.as_array() {
+                    apply_queue_timings(&mut players, q_arr);
+                }
+            }
+        }
+        Ok(players)
     }
 
     pub async fn get_playlists(&self) -> Result<Vec<MassPlaylist>, String> {
@@ -488,10 +529,10 @@ impl MassClient {
     }
 
     /// Persistent Music Assistant WebSocket (`/ws`) listener pushing real-time
-    /// `player_updated` / `queue_updated` updates into the plugin state.
-    pub async fn run_ws_loop<F>(&self, mut on_player_update: F)
+    /// `player_updated` / `queue_updated` / `queue_time_updated` updates into the plugin state.
+    pub async fn run_ws_loop<F>(&self, mut on_update: F)
     where
-        F: FnMut(Vec<MassPlayer>, bool) + Send + 'static,
+        F: FnMut(MassWsUpdate) + Send + 'static,
     {
         let mut backoff_secs = 2u64;
         loop {
@@ -527,7 +568,7 @@ impl MassClient {
 
                     // Initial players snapshot
                     if let Ok(players) = self.get_players().await {
-                        on_player_update(players, true);
+                        on_update(MassWsUpdate::ReplaceAll(players));
                     }
 
                     // Also request players/all over WS in case HTTP needed WS auth first
@@ -562,20 +603,31 @@ impl MassClient {
                                                         .filter_map(|p| parse_player(p, &base))
                                                         .collect();
                                                     if !parsed.is_empty() {
-                                                        on_player_update(parsed, true);
+                                                        on_update(MassWsUpdate::ReplaceAll(parsed));
                                                     }
                                                 }
                                             } else if let Some(ev) = val.get("event").and_then(|v| v.as_str()) {
                                                 if ev == "player_updated" || ev == "player_added" {
                                                     if let Some(data) = val.get("data") {
                                                         if let Some(p) = parse_player(data, &base) {
-                                                            on_player_update(vec![p], false);
+                                                            on_update(MassWsUpdate::UpsertPlayer(p));
+                                                        }
+                                                    }
+                                                } else if ev == "queue_time_updated" {
+                                                    if let (Some(pid), Some(elapsed)) = (
+                                                        val.get("object_id").and_then(|v| v.as_str()),
+                                                        val.get("data").and_then(json_to_f64),
+                                                    ) {
+                                                        if elapsed >= 0.0 {
+                                                            on_update(MassWsUpdate::QueueElapsed {
+                                                                player_id: pid.to_string(),
+                                                                elapsed,
+                                                            });
                                                         }
                                                     }
                                                 } else if ev == "queue_updated" {
-                                                    // Refresh single affected player or all players
                                                     if let Ok(players) = self.get_players().await {
-                                                        on_player_update(players, true);
+                                                        on_update(MassWsUpdate::ReplaceAll(players));
                                                     }
                                                 }
                                             }
@@ -594,7 +646,7 @@ impl MassClient {
                 Err(_) => {
                     // Fallback HTTP poll while WS reconnects
                     if let Ok(players) = self.get_players().await {
-                        on_player_update(players, true);
+                        on_update(MassWsUpdate::ReplaceAll(players));
                     }
                     tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                     backoff_secs = (backoff_secs * 2).min(15);
@@ -736,6 +788,26 @@ pub fn parse_player(item: &Value, base_url: &str) -> Option<MassPlayer> {
         })
         .or_else(|| resolve_image_url(item, base_url));
 
+    let media_duration = cm
+        .and_then(|m| m.get("duration"))
+        .or_else(|| item.get("media_duration"))
+        .and_then(json_to_f64)
+        .filter(|&d| d > 0.0);
+
+    let raw_elapsed = cm
+        .and_then(|m| m.get("elapsed_time"))
+        .or_else(|| item.get("elapsed_time"))
+        .and_then(json_to_f64)
+        .filter(|&e| e >= 0.0);
+
+    let elapsed_last_updated = cm
+        .and_then(|m| m.get("elapsed_time_last_updated"))
+        .or_else(|| item.get("elapsed_time_last_updated"))
+        .and_then(json_to_f64);
+
+    let (media_elapsed, media_elapsed_updated_at) =
+        normalize_elapsed_timing(raw_elapsed, elapsed_last_updated, &state, media_duration);
+
     Some(MassPlayer {
         player_id,
         name,
@@ -747,7 +819,69 @@ pub fn parse_player(item: &Value, base_url: &str) -> Option<MassPlayer> {
         media_artist,
         media_album,
         media_image_url,
+        media_duration,
+        media_elapsed,
+        media_elapsed_updated_at,
     })
+}
+
+fn json_to_f64(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_i64().map(|n| n as f64))
+        .or_else(|| v.as_u64().map(|n| n as f64))
+}
+
+fn normalize_elapsed_timing(
+    raw_elapsed: Option<f64>,
+    last_updated_epoch: Option<f64>,
+    state: &str,
+    duration: Option<f64>,
+) -> (Option<f64>, Option<Instant>) {
+    let Some(mut elapsed) = raw_elapsed else {
+        return (None, None);
+    };
+    if state == "playing" {
+        if let Some(ts) = last_updated_epoch.filter(|&t| t > 1_000_000_000.0) {
+            if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                let age = (now.as_secs_f64() - ts).clamp(0.0, 3600.0);
+                elapsed += age;
+            }
+        }
+    }
+    if let Some(dur) = duration.filter(|&d| d > 0.0) {
+        elapsed = elapsed.min(dur);
+    }
+    (Some(elapsed.max(0.0)), Some(Instant::now()))
+}
+
+fn apply_queue_timings(players: &mut [MassPlayer], queues: &[Value]) {
+    for q in queues {
+        let Some(qid) = q.get("queue_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(p) = players.iter_mut().find(|p| p.player_id == qid) else {
+            continue;
+        };
+        if p.media_duration.is_none() {
+            p.media_duration = q
+                .get("current_item")
+                .and_then(|ci| {
+                    ci.get("duration")
+                        .or_else(|| ci.get("media_item").and_then(|mi| mi.get("duration")))
+                })
+                .and_then(json_to_f64)
+                .filter(|&d| d > 0.0);
+        }
+        if p.media_elapsed.is_none() {
+            let raw_el = q.get("elapsed_time").and_then(json_to_f64);
+            let ts = q.get("elapsed_time_last_updated").and_then(json_to_f64);
+            let (el, at) = normalize_elapsed_timing(raw_el, ts, &p.state, p.media_duration);
+            if el.is_some() {
+                p.media_elapsed = el;
+                p.media_elapsed_updated_at = at;
+            }
+        }
+    }
 }
 
 fn normalize_img_str(s: &str, base_url: &str) -> String {
