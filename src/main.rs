@@ -9,6 +9,7 @@ use protocol::{BridgeActionMeta, BridgeCommand, BridgeConfigRow, BridgeEvent, Ho
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -32,6 +33,21 @@ struct StitchedPairInfo {
     right_slot: String,
     is_left: bool,
 }
+
+#[derive(Clone, Debug)]
+struct PendingVolumeOp {
+    target_vol: u8,
+    is_group: bool,
+    dirty: bool,
+    last_input_at: Instant,
+    echo_guard_until: Instant,
+    settled_server_vol: Option<u8>,
+}
+
+const VOLUME_COALESCE_IDLE_MS: u64 = 120;
+const VOLUME_COALESCE_MAX_WAIT_MS: u64 = 200;
+const VOLUME_ECHO_GUARD_MS: u64 = 1500;
+const VOLUME_SETTLE_GUARD_MS: u64 = 1250;
 
 struct PluginState {
     plugin_dir: PathBuf,
@@ -62,6 +78,14 @@ struct PluginState {
     dial_playlist_launched_until: HashMap<String, Instant>,
     /// Per-slot browsed player index on `PlayerSelectorAction` dials.
     dial_player_index: HashMap<String, usize>,
+    /// Monotonic counter incremented on every inbound Music Assistant WS update.
+    ws_update_gen: Arc<AtomicU64>,
+    /// Throttle timestamp for end-of-track HTTP fallback reconciliation.
+    last_stalled_reconcile: Option<Instant>,
+    /// Per-player coalesced volume target & WS echo-suppression guard while turning dials.
+    pending_volume_targets: HashMap<String, PendingVolumeOp>,
+    /// Tracks players with an active serialized HTTP volume dispatcher task.
+    volume_workers_active: HashSet<String>,
     connection_status: String,
     login_status: String,
     draft_username: String,
@@ -1586,6 +1610,10 @@ async fn main() {
         dial_playlist_index: HashMap::new(),
         dial_playlist_launched_until: HashMap::new(),
         dial_player_index: HashMap::new(),
+        ws_update_gen: Arc::new(AtomicU64::new(0)),
+        last_stalled_reconcile: None,
+        pending_volume_targets: HashMap::new(),
+        volume_workers_active: HashSet::new(),
         connection_status: "Not tested yet".into(),
         login_status: String::new(),
         draft_username: String::new(),
@@ -1604,13 +1632,25 @@ async fn main() {
                     let em = ws_emitter.clone();
                     tokio::spawn(async move {
                         let only_stitched_timing = match ws_update {
-                            MassWsUpdate::ReplaceAll(updated_players) => {
+                            MassWsUpdate::ReplaceAll(mut updated_players) => {
                                 let mut guard = st.lock().await;
+                                guard.ws_update_gen.fetch_add(1, Ordering::Relaxed);
+                                let now = Instant::now();
+                                for p in &mut updated_players {
+                                    let pid = p.player_id.clone();
+                                    let pending = guard.pending_volume_targets.get_mut(&pid);
+                                    apply_volume_echo_guard(p, pending, now);
+                                }
                                 guard.players = updated_players;
                                 false
                             }
                             MassWsUpdate::UpsertPlayer(mut up) => {
                                 let mut guard = st.lock().await;
+                                guard.ws_update_gen.fetch_add(1, Ordering::Relaxed);
+                                let now = Instant::now();
+                                let pid = up.player_id.clone();
+                                let pending = guard.pending_volume_targets.get_mut(&pid);
+                                apply_volume_echo_guard(&mut up, pending, now);
                                 if let Some(ex) = guard
                                     .players
                                     .iter_mut()
@@ -1636,6 +1676,7 @@ async fn main() {
                             }
                             MassWsUpdate::QueueElapsed { player_id, elapsed } => {
                                 let mut guard = st.lock().await;
+                                guard.ws_update_gen.fetch_add(1, Ordering::Relaxed);
                                 if let Some(p) = guard
                                     .players
                                     .iter_mut()
@@ -1669,10 +1710,10 @@ async fn main() {
             let mut interval = tokio::time::interval(Duration::from_millis(500));
             loop {
                 interval.tick().await;
-                let pairs_to_tick: Vec<StitchedPairInfo> = {
-                    let g = tick_state.lock().await;
+                let (pairs_to_tick, stalled_reconcile_client) = {
+                    let mut g = tick_state.lock().await;
                     let pairs = g.all_active_stitched_pairs();
-                    pairs
+                    let pairs_to_tick: Vec<StitchedPairInfo> = pairs
                         .into_iter()
                         .filter(|pair| {
                             let hud_now = g.is_stitch_vol_hud_active(&pair.device_key);
@@ -1690,8 +1731,57 @@ async fn main() {
                                 .map(|p| p.state == "playing")
                                 .unwrap_or(false)
                         })
-                        .collect()
+                        .collect();
+
+                    // Self-heal if any playing track ran >=2.5s past its duration without a
+                    // server push (missed track-boundary event or stale WebSocket).
+                    let any_past_end = g
+                        .slots
+                        .values()
+                        .any(|inst| {
+                            g.resolve_player(&inst.settings)
+                                .map(|p| p.is_past_track_end(2.5))
+                                .unwrap_or(false)
+                        });
+                    let should_reconcile = any_past_end
+                        && g.last_stalled_reconcile
+                            .map(|t| t.elapsed() >= Duration::from_secs(6))
+                            .unwrap_or(true);
+                    let reconcile_client = if should_reconcile {
+                        g.last_stalled_reconcile = Some(Instant::now());
+                        Some(g.client.clone())
+                    } else {
+                        None
+                    };
+                    (pairs_to_tick, reconcile_client)
                 };
+                if let Some(rc_client) = stalled_reconcile_client {
+                    let st_rec = tick_state.clone();
+                    let em_rec = tick_emitter.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut fresh_players) = rc_client.get_players().await {
+                            let changed = {
+                                let mut g = st_rec.lock().await;
+                                let now = Instant::now();
+                                for p in &mut fresh_players {
+                                    let pid = p.player_id.clone();
+                                    let pending = g.pending_volume_targets.get_mut(&pid);
+                                    apply_volume_echo_guard(p, pending, now);
+                                }
+                                let diff = players_media_changed(&g.players, &fresh_players);
+                                g.players = fresh_players;
+                                diff
+                            };
+                            if changed {
+                                eprintln!(
+                                    "[ballista-mass] End-of-track HTTP fallback detected track/state change — re-rendering & probing WebSocket"
+                                );
+                                rc_client.trigger_ws_resync();
+                            }
+                            render_all_slots(st_rec, &em_rec).await;
+                        }
+                    });
+                }
                 for pair in pairs_to_tick {
                     render_stitched_pair(tick_state.clone(), &tick_emitter, &pair, false).await;
                 }
@@ -2325,6 +2415,14 @@ async fn main() {
                     });
                 }
             }
+            "device_sleep" => {
+                // On wake/unlock, immediately probe/reconnect the Music Assistant WebSocket
+                // and pull a fresh player snapshot so Now Playing never stays stale after sleep.
+                if cmd.sleeping == Some(false) {
+                    let client = state.lock().await.client.clone();
+                    client.trigger_ws_resync();
+                }
+            }
             "shutdown" => {
                 break;
             }
@@ -2351,20 +2449,32 @@ async fn handle_press(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slo
                 return;
             };
             if pair.is_left {
+                let gen_before = state
+                    .lock()
+                    .await
+                    .ws_update_gen
+                    .load(Ordering::Relaxed);
                 if client.player_command(&player.player_id, "play_pause").await.is_err() {
                     emitter.show_error(slot, 1);
+                } else {
+                    schedule_post_command_reconcile(state.clone(), emitter.clone(), gen_before);
                 }
             } else {
                 let new_muted = !player.volume_muted;
                 {
                     let mut g = state.lock().await;
+                    g.pending_volume_targets.remove(&player.player_id);
                     if let Some(p) = g.players.iter_mut().find(|p| p.player_id == player.player_id) {
                         p.volume_muted = new_muted;
                     }
                     g.arm_stitch_vol_hud(&pair.device_key);
                 }
                 render_stitched_pair(state.clone(), emitter, &pair, true).await;
-                if client.set_mute(&player.player_id, new_muted).await.is_err() {
+                if client
+                    .set_mute(&player.player_id, new_muted, player.is_group)
+                    .await
+                    .is_err()
+                {
                     emitter.show_error(slot, 1);
                 }
             }
@@ -2457,6 +2567,12 @@ async fn handle_press(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slo
         return;
     };
 
+    let gen_before = state
+        .lock()
+        .await
+        .ws_update_gen
+        .load(Ordering::Relaxed);
+
     let res = match stem {
         "NowPlayingAction" | "PlayPauseAction" => {
             client.player_command(&player.player_id, "play_pause").await
@@ -2466,7 +2582,20 @@ async fn handle_press(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slo
         "StopAction" => client.player_command(&player.player_id, "stop").await,
         "NextTrackAction" => client.player_command(&player.player_id, "next").await,
         "PreviousTrackAction" => client.player_command(&player.player_id, "previous").await,
-        "VolumeAction" => client.set_mute(&player.player_id, !player.volume_muted).await,
+        "VolumeAction" => {
+            let new_muted = !player.volume_muted;
+            {
+                let mut g = state.lock().await;
+                g.pending_volume_targets.remove(&player.player_id);
+                if let Some(p) = g.players.iter_mut().find(|p| p.player_id == player.player_id) {
+                    p.volume_muted = new_muted;
+                }
+            }
+            render_all_slots(state.clone(), emitter).await;
+            client
+                .set_mute(&player.player_id, new_muted, player.is_group)
+                .await
+        }
         "VolumeUpAction" => {
             let step = inst
                 .settings
@@ -2474,16 +2603,9 @@ async fn handle_press(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slo
                 .and_then(|v| v.as_f64())
                 .unwrap_or(5.0)
                 .round() as i32;
-            let new_vol = (player.volume_level as i32 + step).clamp(0, 100) as u8;
-            {
-                let mut g = state.lock().await;
-                if let Some(p) = g.players.iter_mut().find(|p| p.player_id == player.player_id) {
-                    p.volume_level = new_vol;
-                    p.volume_muted = false;
-                }
-            }
+            queue_volume_delta(state.clone(), emitter.clone(), &player.player_id, step, None).await;
             render_all_slots(state.clone(), emitter).await;
-            client.set_volume(&player.player_id, new_vol).await
+            Ok(())
         }
         "VolumeDownAction" => {
             let step = inst
@@ -2492,15 +2614,9 @@ async fn handle_press(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slo
                 .and_then(|v| v.as_f64())
                 .unwrap_or(5.0)
                 .round() as i32;
-            let new_vol = (player.volume_level as i32 - step).clamp(0, 100) as u8;
-            {
-                let mut g = state.lock().await;
-                if let Some(p) = g.players.iter_mut().find(|p| p.player_id == player.player_id) {
-                    p.volume_level = new_vol;
-                }
-            }
+            queue_volume_delta(state.clone(), emitter.clone(), &player.player_id, -step, None).await;
             render_all_slots(state.clone(), emitter).await;
-            client.set_volume(&player.player_id, new_vol).await
+            Ok(())
         }
         "PlaylistAction" => {
             let opt = inst
@@ -2548,6 +2664,18 @@ async fn handle_press(state: Arc<Mutex<PluginState>>, emitter: &HostEmitter, slo
 
     if res.is_err() {
         emitter.show_error(slot, 1);
+    } else if matches!(
+        stem,
+        "NowPlayingAction"
+            | "PlayPauseAction"
+            | "PlayAction"
+            | "PauseAction"
+            | "StopAction"
+            | "NextTrackAction"
+            | "PreviousTrackAction"
+            | "PlaylistAction"
+    ) {
+        schedule_post_command_reconcile(state, emitter.clone(), gen_before);
     }
 }
 
@@ -2641,22 +2769,27 @@ async fn handle_dial_turn(
                     ok
                 };
                 if allowed {
+                    let gen_before = state
+                        .lock()
+                        .await
+                        .ws_update_gen
+                        .load(Ordering::Relaxed);
                     let cmd_name = if delta > 0 { "next" } else { "previous" };
-                    let _ = client.player_command(&player.player_id, cmd_name).await;
+                    if client.player_command(&player.player_id, cmd_name).await.is_ok() {
+                        schedule_post_command_reconcile(state.clone(), emitter.clone(), gen_before);
+                    }
                 }
             } else {
                 let step = setting_f64(&master_settings, "volume_step", 5.0).round() as i32;
-                let new_vol = (player.volume_level as i32 + delta * step).clamp(0, 100) as u8;
-                {
-                    let mut g = state.lock().await;
-                    if let Some(p) = g.players.iter_mut().find(|p| p.player_id == player.player_id) {
-                        p.volume_level = new_vol;
-                        p.volume_muted = false;
-                    }
-                    g.arm_stitch_vol_hud(&pair.device_key);
-                }
+                queue_volume_delta(
+                    state.clone(),
+                    emitter.clone(),
+                    &player.player_id,
+                    delta * step,
+                    Some(&pair.device_key),
+                )
+                .await;
                 render_stitched_pair(state.clone(), emitter, &pair, true).await;
-                let _ = client.set_volume(&player.player_id, new_vol).await;
             }
             return;
         }
@@ -2668,9 +2801,9 @@ async fn handle_dial_turn(
             return;
         };
         let player = g.resolve_player(&inst.settings).cloned();
-        (g.client.clone(), inst, player)
+        (inst, player)
     };
-    let (client, inst, player_opt) = ctx;
+    let (inst, player_opt) = ctx;
     let Some(player) = player_opt else {
         return;
     };
@@ -2681,18 +2814,17 @@ async fn handle_dial_turn(
         .and_then(|v| v.as_f64())
         .unwrap_or(5.0)
         .round() as i32;
-    let new_vol = (player.volume_level as i32 + delta * step).clamp(0, 100) as u8;
 
-    // Optimistic local state update so rapid dial spins feel instant
-    {
-        let mut g = state.lock().await;
-        if let Some(p) = g.players.iter_mut().find(|p| p.player_id == player.player_id) {
-            p.volume_level = new_vol;
-            p.volume_muted = false;
-        }
-    }
+    // Atomic optimistic update + coalesced serialized HTTP dispatch (prevents dial storms)
+    queue_volume_delta(
+        state.clone(),
+        emitter.clone(),
+        &player.player_id,
+        delta * step,
+        None,
+    )
+    .await;
     render_slot(state.clone(), emitter, slot).await;
-    let _ = client.set_volume(&player.player_id, new_vol).await;
 }
 
 async fn handle_touch_tap(
@@ -2723,6 +2855,11 @@ async fn handle_touch_tap(
         let Some(player) = player_opt else {
             return;
         };
+        let gen_before = state
+            .lock()
+            .await
+            .ws_update_gen
+            .load(Ordering::Relaxed);
         let cmd = if norm_x < 0.33 {
             "previous"
         } else if norm_x > 0.67 {
@@ -2732,10 +2869,220 @@ async fn handle_touch_tap(
         };
         if client.player_command(&player.player_id, cmd).await.is_err() {
             emitter.show_error(slot, 1);
+        } else {
+            schedule_post_command_reconcile(state, emitter.clone(), gen_before);
         }
     } else {
         handle_press(state, emitter, slot).await;
     }
+}
+
+fn players_media_changed(old: &[MassPlayer], fresh: &[MassPlayer]) -> bool {
+    if old.len() != fresh.len() {
+        return true;
+    }
+    for fp in fresh {
+        let Some(op) = old.iter().find(|p| p.player_id == fp.player_id) else {
+            return true;
+        };
+        if op.state != fp.state
+            || op.media_title != fp.media_title
+            || op.media_artist != fp.media_artist
+            || op.media_album != fp.media_album
+            || op.media_image_url != fp.media_image_url
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// If an outbound HTTP playback command succeeds but no WebSocket push arrives within 900ms,
+/// pull a fallback `players/all` snapshot over HTTP so the Now Playing card still updates.
+fn schedule_post_command_reconcile(
+    state: Arc<Mutex<PluginState>>,
+    emitter: HostEmitter,
+    gen_before: u64,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let (ws_gen, client) = {
+            let g = state.lock().await;
+            (g.ws_update_gen.clone(), g.client.clone())
+        };
+        if ws_gen.load(Ordering::Relaxed) != gen_before {
+            return;
+        }
+        if let Ok(mut fresh_players) = client.get_players().await {
+            let changed = {
+                let mut g = state.lock().await;
+                let now = Instant::now();
+                for p in &mut fresh_players {
+                    apply_volume_echo_guard(
+                        p,
+                        g.pending_volume_targets.get_mut(&p.player_id),
+                        now,
+                    );
+                }
+                let diff = players_media_changed(&g.players, &fresh_players);
+                g.players = fresh_players;
+                diff
+            };
+            if changed {
+                eprintln!(
+                    "[ballista-mass] Post-command HTTP fallback caught missed WS update — re-rendering"
+                );
+            }
+            render_all_slots(state, &emitter).await;
+        }
+    });
+}
+
+/// Suppresses stale in-flight `volume_level` / `group_volume` WebSocket echoes while a
+/// local dial turn or coalesced volume HTTP command is still settling.
+/// Non-volume fields (track title, artwork, playback state, elapsed) always pass through.
+fn apply_volume_echo_guard(
+    incoming: &mut MassPlayer,
+    pending: Option<&mut PendingVolumeOp>,
+    now: Instant,
+) {
+    if let Some(op) = pending {
+        if op.dirty || now < op.echo_guard_until {
+            op.settled_server_vol = Some(incoming.volume_level);
+            incoming.volume_level = op.target_vol;
+            incoming.volume_muted = false;
+        }
+    }
+}
+
+/// Atomically applies `delta_vol` to the player's local volume state and schedules a
+/// single serialized, coalesced HTTP volume worker per `player_id` so rapid dial spins
+/// never flood Music Assistant with overlapping out-of-order requests.
+async fn queue_volume_delta(
+    state: Arc<Mutex<PluginState>>,
+    emitter: HostEmitter,
+    player_id: &str,
+    delta_vol: i32,
+    arm_stitch_device: Option<&str>,
+) {
+    let spawn_worker = {
+        let mut g = state.lock().await;
+        let now = Instant::now();
+        let Some((cur_vol, is_group)) = g
+            .players
+            .iter()
+            .find(|p| p.player_id == player_id)
+            .map(|p| (p.volume_level, p.is_group))
+        else {
+            return;
+        };
+        let base_vol = g
+            .pending_volume_targets
+            .get(player_id)
+            .filter(|op| op.dirty || now < op.echo_guard_until)
+            .map(|op| op.target_vol)
+            .unwrap_or(cur_vol);
+        let new_vol = (base_vol as i32 + delta_vol).clamp(0, 100) as u8;
+        if let Some(p) = g.players.iter_mut().find(|p| p.player_id == player_id) {
+            p.volume_level = new_vol;
+            p.volume_muted = false;
+        }
+
+        g.pending_volume_targets.insert(
+            player_id.to_string(),
+            PendingVolumeOp {
+                target_vol: new_vol,
+                is_group,
+                dirty: true,
+                last_input_at: now,
+                echo_guard_until: now + Duration::from_millis(VOLUME_ECHO_GUARD_MS),
+                settled_server_vol: None,
+            },
+        );
+        if let Some(dk) = arm_stitch_device {
+            g.arm_stitch_vol_hud(dk);
+        }
+        g.volume_workers_active.insert(player_id.to_string())
+    };
+
+    if !spawn_worker {
+        return;
+    }
+
+    let pid = player_id.to_string();
+    tokio::spawn(async move {
+        let mut last_sent_at: Option<Instant> = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            enum Step {
+                Wait,
+                Send(MassClient, u8, bool),
+                Done(Option<u8>),
+            }
+
+            let step = {
+                let mut g = state.lock().await;
+                let now = Instant::now();
+                let Some(op) = g.pending_volume_targets.get_mut(&pid) else {
+                    g.volume_workers_active.remove(&pid);
+                    return;
+                };
+                if op.dirty {
+                    let idle_ready =
+                        op.last_input_at.elapsed() >= Duration::from_millis(VOLUME_COALESCE_IDLE_MS);
+                    let max_wait_ready = last_sent_at
+                        .map(|t| t.elapsed() >= Duration::from_millis(VOLUME_COALESCE_MAX_WAIT_MS))
+                        .unwrap_or(false);
+                    if idle_ready || max_wait_ready {
+                        let target = op.target_vol;
+                        let is_group = op.is_group;
+                        op.dirty = false;
+                        op.settled_server_vol = None;
+                        op.echo_guard_until = now + Duration::from_millis(VOLUME_ECHO_GUARD_MS);
+                        Step::Send(g.client.clone(), target, is_group)
+                    } else {
+                        Step::Wait
+                    }
+                } else if now < op.echo_guard_until {
+                    Step::Wait
+                } else {
+                    let settled = op.settled_server_vol.filter(|&sv| sv != op.target_vol);
+                    g.pending_volume_targets.remove(&pid);
+                    g.volume_workers_active.remove(&pid);
+                    Step::Done(settled)
+                }
+            };
+
+            match step {
+                Step::Wait => continue,
+                Step::Send(client, target_vol, is_group) => {
+                    last_sent_at = Some(Instant::now());
+                    if let Err(err) = client.set_volume(&pid, target_vol, is_group).await {
+                        eprintln!(
+                            "[ballista-mass] Volume update failed for '{pid}' (target={target_vol}%, group={is_group}): {err}"
+                        );
+                    }
+                    let mut g = state.lock().await;
+                    if let Some(op) = g.pending_volume_targets.get_mut(&pid) {
+                        op.echo_guard_until =
+                            Instant::now() + Duration::from_millis(VOLUME_SETTLE_GUARD_MS);
+                    }
+                }
+                Step::Done(settled_vol_opt) => {
+                    if let Some(sv) = settled_vol_opt {
+                        let mut g = state.lock().await;
+                        if let Some(p) = g.players.iter_mut().find(|p| p.player_id == pid) {
+                            p.volume_level = sv;
+                        }
+                        drop(g);
+                        render_all_slots(state, &emitter).await;
+                    }
+                    break;
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2901,5 +3248,144 @@ mod tests {
         assert!(Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets/player-select-symbolic.svg")
             .is_file());
+    }
+
+    #[test]
+    fn ws_watchdog_detects_sleep_jump_idle_ping_and_pong_timeout() {
+        use mass_api::{evaluate_ws_watchdog, WsWatchdogAction};
+
+        // Healthy active traffic -> continue
+        assert_eq!(
+            evaluate_ws_watchdog(Some(Duration::from_secs(5)), Duration::from_secs(4), None),
+            WsWatchdogAction::Continue
+        );
+        // Idle >= 20s with no pending ping -> send ping
+        assert_eq!(
+            evaluate_ws_watchdog(Some(Duration::from_secs(5)), Duration::from_secs(20), None),
+            WsWatchdogAction::SendPing
+        );
+        // Pending ping < 10s -> wait for pong
+        assert_eq!(
+            evaluate_ws_watchdog(
+                Some(Duration::from_secs(5)),
+                Duration::from_secs(25),
+                Some(Duration::from_secs(5))
+            ),
+            WsWatchdogAction::Continue
+        );
+        // Pending ping >= 10s -> dead/half-open socket -> reconnect
+        assert_eq!(
+            evaluate_ws_watchdog(
+                Some(Duration::from_secs(5)),
+                Duration::from_secs(30),
+                Some(Duration::from_secs(10))
+            ),
+            WsWatchdogAction::ReconnectPongTimeout
+        );
+        // Host sleep/suspend jump (e.g. 4 hours across a 5s tick) -> immediate reconnect
+        assert_eq!(
+            evaluate_ws_watchdog(
+                Some(Duration::from_secs(14400)),
+                Duration::from_secs(1),
+                None
+            ),
+            WsWatchdogAction::ReconnectSleepJump
+        );
+        // Backward NTP clock adjustment (None) -> never false-reconnect
+        assert_eq!(
+            evaluate_ws_watchdog(None, Duration::from_secs(2), None),
+            WsWatchdogAction::Continue
+        );
+    }
+
+    #[test]
+    fn player_is_past_track_end_and_media_diff_detect_stalled_tracks() {
+        let mut p = mk_player("home", "Home Speaker Group", "playing");
+        p.media_title = "Astral Projection".into();
+        p.media_duration = Some(200.0);
+        p.media_elapsed = Some(195.0);
+        p.media_elapsed_updated_at = Some(Instant::now());
+        assert!(!p.is_past_track_end(2.5));
+
+        // Simulate track running past duration + grace without server push
+        p.media_elapsed = Some(203.0);
+        assert!(p.is_past_track_end(2.5));
+
+        // Paused player at end of track should not trigger stall reconciliation
+        p.state = "paused".into();
+        assert!(!p.is_past_track_end(2.5));
+
+        let mut p2 = p.clone();
+        assert!(!players_media_changed(&[p.clone()], &[p2.clone()]));
+        p2.media_title = "Depths (Pt. I)".into();
+        assert!(players_media_changed(&[p], &[p2]));
+    }
+
+    #[test]
+    fn parse_player_prefers_group_volume_for_speaker_groups_and_individual_volume_otherwise() {
+        let group_json = json!({
+            "player_id": "home_group",
+            "display_name": "Home Speaker Group",
+            "type": "group",
+            "available": true,
+            "playback_state": "playing",
+            "volume_level": 54,
+            "volume_muted": false,
+            "group_volume": 84,
+            "group_volume_muted": true,
+            "group_members": ["kitchen", "bedroom"]
+        });
+        let gp = mass_api::parse_player(&group_json, "http://localhost:8095").unwrap();
+        assert!(gp.is_group);
+        assert_eq!(gp.volume_level, 84);
+        assert!(gp.volume_muted);
+
+        let solo_json = json!({
+            "player_id": "kitchen",
+            "display_name": "Kitchen",
+            "type": "player",
+            "available": true,
+            "playback_state": "playing",
+            "volume_level": 62,
+            "volume_muted": false,
+            "group_volume": 84,
+            "group_members": []
+        });
+        let sp = mass_api::parse_player(&solo_json, "http://localhost:8095").unwrap();
+        assert!(!sp.is_group);
+        assert_eq!(sp.volume_level, 62);
+        assert!(!sp.volume_muted);
+    }
+
+    #[test]
+    fn volume_echo_guard_blocks_stale_ws_echoes_but_preserves_track_updates_and_settles() {
+        let now = Instant::now();
+        let mut op = PendingVolumeOp {
+            target_vol: 65,
+            is_group: true,
+            dirty: false,
+            last_input_at: now,
+            echo_guard_until: now + Duration::from_secs(1),
+            settled_server_vol: None,
+        };
+
+        // Incoming stale Chromecast bounce (23%) with a brand-new song title
+        let mut incoming = mk_player("home_group", "Home Speaker Group", "playing");
+        incoming.volume_level = 23;
+        incoming.volume_muted = true;
+        incoming.media_title = "New Song".into();
+
+        apply_volume_echo_guard(&mut incoming, Some(&mut op), now);
+        assert_eq!(incoming.volume_level, 65, "must keep optimistic volume during guard window");
+        assert!(!incoming.volume_muted);
+        assert_eq!(incoming.media_title, "New Song", "non-volume updates must still flow");
+        assert_eq!(op.settled_server_vol, Some(23));
+
+        // Once guard expires and dirty == false, server updates pass through normally
+        let after_guard = op.echo_guard_until + Duration::from_millis(10);
+        let mut settled_in = mk_player("home_group", "Home Speaker Group", "playing");
+        settled_in.volume_level = 64;
+        apply_volume_echo_guard(&mut settled_in, Some(&mut op), after_guard);
+        assert_eq!(settled_in.volume_level, 64);
     }
 }

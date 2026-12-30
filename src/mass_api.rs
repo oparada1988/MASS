@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
@@ -40,6 +40,7 @@ pub struct MassPlayer {
     pub player_id: String,
     pub name: String,
     pub available: bool,
+    pub is_group: bool,
     pub state: String, // "playing", "paused", "idle"
     pub volume_level: u8,
     pub volume_muted: bool,
@@ -67,6 +68,24 @@ impl MassPlayer {
         }
         Some(secs)
     }
+
+    /// Returns true if the track is marked `playing` and local elapsed estimation has
+    /// run past `media_duration + grace_secs` without a fresh server update (indicates a
+    /// missed track-boundary event or stale WebSocket).
+    pub fn is_past_track_end(&self, grace_secs: f64) -> bool {
+        if self.state != "playing" {
+            return false;
+        }
+        let (Some(dur), Some(base), Some(updated_at)) = (
+            self.media_duration.filter(|&d| d > 0.0),
+            self.media_elapsed,
+            self.media_elapsed_updated_at,
+        ) else {
+            return false;
+        };
+        let raw_elapsed = base.max(0.0) + updated_at.elapsed().as_secs_f64();
+        raw_elapsed >= dur + grace_secs.max(0.0)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -90,6 +109,46 @@ pub enum MassWsUpdate {
 pub struct MassClient {
     config: Arc<RwLock<MassConfig>>,
     cache_dir: PathBuf,
+    ws_wakeup: Arc<Notify>,
+}
+
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_WATCHDOG_TICK: Duration = Duration::from_secs(5);
+const WS_PING_IDLE_SECS: u64 = 20;
+const WS_PONG_TIMEOUT_SECS: u64 = 10;
+/// If wall-clock time advances by more than this across a 5-second watchdog tick,
+/// the host suspended/slept and any TCP WebSocket is likely half-open.
+const WS_SLEEP_JUMP_SECS: u64 = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WsWatchdogAction {
+    Continue,
+    SendPing,
+    ReconnectSleepJump,
+    ReconnectPongTimeout,
+}
+
+pub(crate) fn evaluate_ws_watchdog(
+    wall_elapsed: Option<Duration>,
+    since_last_rx: Duration,
+    pending_ping_elapsed: Option<Duration>,
+) -> WsWatchdogAction {
+    if let Some(w) = wall_elapsed {
+        if w >= Duration::from_secs(WS_SLEEP_JUMP_SECS) {
+            return WsWatchdogAction::ReconnectSleepJump;
+        }
+    }
+    if let Some(p) = pending_ping_elapsed {
+        if p >= Duration::from_secs(WS_PONG_TIMEOUT_SECS) {
+            return WsWatchdogAction::ReconnectPongTimeout;
+        }
+        return WsWatchdogAction::Continue;
+    }
+    if since_last_rx >= Duration::from_secs(WS_PING_IDLE_SECS) {
+        return WsWatchdogAction::SendPing;
+    }
+    WsWatchdogAction::Continue
 }
 
 impl MassClient {
@@ -98,7 +157,14 @@ impl MassClient {
         Self {
             config: Arc::new(RwLock::new(config)),
             cache_dir,
+            ws_wakeup: Arc::new(Notify::new()),
         }
+    }
+
+    /// Signals `run_ws_loop` (e.g. on system wake/unlock via `device_sleep`) to immediately
+    /// verify/reconnect the WebSocket and pull a fresh player snapshot.
+    pub fn trigger_ws_resync(&self) {
+        self.ws_wakeup.notify_one();
     }
 
     pub async fn get_config(&self) -> MassConfig {
@@ -424,8 +490,25 @@ impl MassClient {
             .map(|_| ())
     }
 
-    pub async fn set_volume(&self, player_id: &str, volume_level: u8) -> Result<(), String> {
+    pub async fn set_volume(
+        &self,
+        player_id: &str,
+        volume_level: u8,
+        is_group: bool,
+    ) -> Result<(), String> {
         let lvl = volume_level.min(100);
+        if is_group
+            && self
+                .send_command(
+                    "players/cmd/group_volume",
+                    json!({ "player_id": player_id, "volume_level": lvl }),
+                    None,
+                )
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
         self.send_command(
             "players/cmd/volume_set",
             json!({ "player_id": player_id, "volume_level": lvl }),
@@ -435,7 +518,24 @@ impl MassClient {
         .map(|_| ())
     }
 
-    pub async fn set_mute(&self, player_id: &str, muted: bool) -> Result<(), String> {
+    pub async fn set_mute(
+        &self,
+        player_id: &str,
+        muted: bool,
+        is_group: bool,
+    ) -> Result<(), String> {
+        if is_group
+            && self
+                .send_command(
+                    "players/cmd/group_volume_mute",
+                    json!({ "player_id": player_id, "muted": muted }),
+                    None,
+                )
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
         self.send_command(
             "players/cmd/volume_mute",
             json!({ "player_id": player_id, "muted": muted }),
@@ -530,6 +630,8 @@ impl MassClient {
 
     /// Persistent Music Assistant WebSocket (`/ws`) listener pushing real-time
     /// `player_updated` / `queue_updated` / `queue_time_updated` updates into the plugin state.
+    /// Includes client-initiated Ping/Pong keepalive, wall-clock suspend/resume detection,
+    /// and host `device_sleep` wake recovery so half-open sockets never freeze Now Playing.
     pub async fn run_ws_loop<F>(&self, mut on_update: F)
     where
         F: FnMut(MassWsUpdate) + Send + 'static,
@@ -551,19 +653,39 @@ impl MassClient {
                 format!("ws://{base}/ws")
             };
 
-            match tokio_tungstenite::connect_async(&ws_url).await {
-                Ok((ws_stream, _)) => {
+            let connect_res =
+                tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(&ws_url))
+                    .await;
+
+            match connect_res {
+                Ok(Ok((ws_stream, _))) => {
                     backoff_secs = 2;
+                    let connected_at = Instant::now();
+                    eprintln!("[ballista-mass] Connected to Music Assistant WebSocket ({ws_url})");
                     let (mut write, mut read) = ws_stream.split();
 
                     // Authenticate WebSocket session when token is set (Music Assistant v2.7+)
+                    let mut auth_msg_id: Option<String> = None;
                     if !cfg.token.trim().is_empty() {
+                        let mid = format!("auth_{}", Uuid::new_v4());
                         let auth_msg = json!({
-                            "message_id": Uuid::new_v4().to_string(),
+                            "message_id": mid,
                             "command": "auth",
                             "args": { "token": cfg.token.trim() }
                         });
-                        let _ = write.send(Message::Text(auth_msg.to_string().into())).await;
+                        auth_msg_id = Some(mid);
+                        if !matches!(
+                            tokio::time::timeout(
+                                WS_WRITE_TIMEOUT,
+                                write.send(Message::Text(auth_msg.to_string().into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            eprintln!("[ballista-mass] WebSocket auth send failed; reconnecting");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            continue;
+                        }
                     }
 
                     // Initial players snapshot
@@ -577,25 +699,117 @@ impl MassClient {
                         "command": "players/all",
                         "args": {}
                     });
-                    let _ = write.send(Message::Text(players_msg.to_string().into())).await;
+                    if !matches!(
+                        tokio::time::timeout(
+                            WS_WRITE_TIMEOUT,
+                            write.send(Message::Text(players_msg.to_string().into())),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        eprintln!("[ballista-mass] WebSocket init_players send failed; reconnecting");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
 
                     let cfg_snapshot = cfg.clone();
                     let mut config_poll = tokio::time::interval(Duration::from_secs(3));
+                    config_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut watchdog_tick = tokio::time::interval(WS_WATCHDOG_TICK);
+                    watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    // Consume initial immediate ticks so we don't fire on t=0
+                    config_poll.tick().await;
+                    watchdog_tick.tick().await;
+
+                    let mut last_rx = Instant::now();
+                    let mut pending_ping_sent: Option<Instant> = None;
+                    let mut last_wall = SystemTime::now();
+
                     loop {
                         tokio::select! {
                             _ = config_poll.tick() => {
                                 let latest = self.get_config().await;
                                 if latest.server_url != cfg_snapshot.server_url || latest.token != cfg_snapshot.token {
+                                    eprintln!("[ballista-mass] Server URL or token changed; reconnecting WebSocket");
                                     break;
+                                }
+                            }
+                            _ = self.ws_wakeup.notified() => {
+                                // Debounce bursty wake signals (e.g. multiple Stream Decks waking simultaneously)
+                                if connected_at.elapsed() >= Duration::from_secs(2) {
+                                    eprintln!("[ballista-mass] Wake/resync signal received — reconnecting WebSocket & refreshing state");
+                                    break;
+                                }
+                            }
+                            _ = watchdog_tick.tick() => {
+                                let now_wall = SystemTime::now();
+                                let wall_elapsed = now_wall.duration_since(last_wall).ok();
+                                last_wall = now_wall;
+
+                                let action = evaluate_ws_watchdog(
+                                    wall_elapsed,
+                                    last_rx.elapsed(),
+                                    pending_ping_sent.map(|t| t.elapsed()),
+                                );
+                                match action {
+                                    WsWatchdogAction::Continue => {}
+                                    WsWatchdogAction::ReconnectSleepJump => {
+                                        eprintln!(
+                                            "[ballista-mass] Detected system sleep/clock jump ({}s) — reconnecting WebSocket",
+                                            wall_elapsed.map(|d| d.as_secs()).unwrap_or(0)
+                                        );
+                                        break;
+                                    }
+                                    WsWatchdogAction::ReconnectPongTimeout => {
+                                        eprintln!(
+                                            "[ballista-mass] WebSocket Ping timed out after {}s (dead/half-open socket) — reconnecting",
+                                            WS_PONG_TIMEOUT_SECS
+                                        );
+                                        break;
+                                    }
+                                    WsWatchdogAction::SendPing => {
+                                        match tokio::time::timeout(
+                                            WS_WRITE_TIMEOUT,
+                                            write.send(Message::Ping(Vec::new().into())),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(())) => {
+                                                pending_ping_sent = Some(Instant::now());
+                                            }
+                                            Ok(Err(e)) => {
+                                                eprintln!("[ballista-mass] WebSocket Ping send error ({e}) — reconnecting");
+                                                break;
+                                            }
+                                            Err(_) => {
+                                                eprintln!("[ballista-mass] WebSocket Ping send timed out — reconnecting");
+                                                break;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             msg_opt = read.next() => {
                                 let Some(msg_res) = msg_opt else {
+                                    eprintln!("[ballista-mass] WebSocket stream ended (EOF) — reconnecting");
                                     break;
                                 };
                                 match msg_res {
                                     Ok(Message::Text(txt)) => {
+                                        last_rx = Instant::now();
+                                        pending_ping_sent = None;
                                         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                            if let Some(ref aid) = auth_msg_id {
+                                                if val.get("message_id").and_then(|v| v.as_str()) == Some(aid.as_str()) {
+                                                    if let Some(err_code) = val.get("error_code") {
+                                                        eprintln!(
+                                                            "[ballista-mass] WebSocket auth error: code={} details={}",
+                                                            err_code,
+                                                            val.get("details").and_then(|v| v.as_str()).unwrap_or("")
+                                                        );
+                                                    }
+                                                }
+                                            }
                                             if val.get("message_id").and_then(|v| v.as_str()) == Some("init_players") {
                                                 if let Some(arr) = val.get("result").and_then(|v| v.as_array()) {
                                                     let parsed: Vec<MassPlayer> = arr
@@ -634,17 +848,54 @@ impl MassClient {
                                         }
                                     }
                                     Ok(Message::Ping(p)) => {
-                                        let _ = write.send(Message::Pong(p)).await;
+                                        last_rx = Instant::now();
+                                        pending_ping_sent = None;
+                                        if !matches!(
+                                            tokio::time::timeout(
+                                                WS_WRITE_TIMEOUT,
+                                                write.send(Message::Pong(p)),
+                                            )
+                                            .await,
+                                            Ok(Ok(()))
+                                        ) {
+                                            eprintln!("[ballista-mass] WebSocket Pong reply failed — reconnecting");
+                                            break;
+                                        }
                                     }
-                                    Ok(Message::Close(_)) | Err(_) => break,
+                                    Ok(Message::Pong(_)) | Ok(Message::Binary(_)) => {
+                                        last_rx = Instant::now();
+                                        pending_ping_sent = None;
+                                    }
+                                    Ok(Message::Close(frame)) => {
+                                        eprintln!("[ballista-mass] WebSocket closed by server ({frame:?}) — reconnecting");
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[ballista-mass] WebSocket read error ({e}) — reconnecting");
+                                        break;
+                                    }
                                     _ => {}
                                 }
                             }
                         }
                     }
+
+                    // Guard against tight reconnect loops if the server immediately drops connections
+                    if connected_at.elapsed() < Duration::from_secs(2) {
+                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        backoff_secs = (backoff_secs * 2).min(15);
+                    }
+                }
+                Ok(Err(e)) => {
+                    eprintln!("[ballista-mass] WebSocket connect failed ({e}); retrying in {backoff_secs}s");
+                    if let Ok(players) = self.get_players().await {
+                        on_update(MassWsUpdate::ReplaceAll(players));
+                    }
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(15);
                 }
                 Err(_) => {
-                    // Fallback HTTP poll while WS reconnects
+                    eprintln!("[ballista-mass] WebSocket connect timed out; retrying in {backoff_secs}s");
                     if let Ok(players) = self.get_players().await {
                         on_update(MassWsUpdate::ReplaceAll(players));
                     }
@@ -747,21 +998,46 @@ pub fn parse_player(item: &Value, base_url: &str) -> Option<MassPlayer> {
         .get("available")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let player_type = item
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let has_group_members = item
+        .get("group_members")
+        .or_else(|| item.get("group_childs"))
+        .and_then(|v| v.as_array())
+        .map(|arr| !arr.is_empty())
+        .unwrap_or(false);
+    let is_group = player_type == "group" || has_group_members;
     let state = item
         .get("playback_state")
         .or_else(|| item.get("state"))
         .and_then(|v| v.as_str())
         .unwrap_or("idle")
         .to_lowercase();
-    let volume_level = item
-        .get("volume_level")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(50)
-        .min(100) as u8;
-    let volume_muted = item
-        .get("volume_muted")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let volume_level = if is_group {
+        item.get("group_volume")
+            .or_else(|| item.get("volume_level"))
+            .and_then(json_to_f64)
+            .map(|n| n.round().clamp(0.0, 100.0) as u8)
+            .unwrap_or(50)
+    } else {
+        item.get("volume_level")
+            .and_then(json_to_f64)
+            .map(|n| n.round().clamp(0.0, 100.0) as u8)
+            .unwrap_or(50)
+    };
+    let volume_muted = if is_group {
+        item.get("group_volume_muted")
+            .or_else(|| item.get("volume_muted"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    } else {
+        item.get("volume_muted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    };
 
     let cm = item.get("current_media");
     let media_title = cm
@@ -812,6 +1088,7 @@ pub fn parse_player(item: &Value, base_url: &str) -> Option<MassPlayer> {
         player_id,
         name,
         available,
+        is_group,
         state,
         volume_level,
         volume_muted,

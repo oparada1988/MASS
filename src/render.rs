@@ -16,6 +16,8 @@ pub const STITCH_H: u32 = DIAL_H;
 static SYSTEM_FONT_STORE: OnceLock<Vec<(Vec<u8>, u32)>> = OnceLock::new();
 static SYSTEM_FONT_REFS: OnceLock<Vec<FontRef<'static>>> = OnceLock::new();
 static BLURRED_COVER_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<RgbaImage>>>> = OnceLock::new();
+static RESIZED_COVER_CACHE: OnceLock<Mutex<HashMap<(PathBuf, u32), Arc<RgbaImage>>>> =
+    OnceLock::new();
 
 fn query_fc_match(pattern: &str) -> Option<(String, u32)> {
     let out = std::process::Command::new("fc-match")
@@ -699,6 +701,28 @@ fn draw_pill(
     w
 }
 
+fn load_resized_cover(cover_path: &Path, size: u32) -> Option<Arc<RgbaImage>> {
+    let key = (cover_path.to_path_buf(), size);
+    let cache = RESIZED_COVER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(hit) = g.get(&key) {
+            return Some(hit.clone());
+        }
+    }
+    let src = image::open(cover_path).ok()?;
+    let resized = Arc::new(
+        src.resize_to_fill(size, size, imageops::FilterType::Lanczos3)
+            .to_rgba8(),
+    );
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 16 {
+            g.clear();
+        }
+        g.insert(key, resized.clone());
+    }
+    Some(resized)
+}
+
 fn composite_cover_rounded(
     img: &mut RgbaImage,
     cover_path: &Path,
@@ -707,12 +731,9 @@ fn composite_cover_rounded(
     size: u32,
     radius: f32,
 ) -> bool {
-    let Ok(src) = image::open(cover_path) else {
+    let Some(resized) = load_resized_cover(cover_path, size) else {
         return false;
     };
-    let resized = src
-        .resize_to_fill(size, size, imageops::FilterType::Lanczos3)
-        .to_rgba8();
     let s = size as f32;
     let r = radius.min(s / 2.0);
     for dy in 0..size {

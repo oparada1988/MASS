@@ -131,6 +131,8 @@ pub struct BridgeCommand {
     pub norm_y: Option<f64>,
     #[serde(default)]
     pub dial_count: Option<usize>,
+    #[serde(default)]
+    pub sleeping: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Clone)]
