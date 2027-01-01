@@ -193,6 +193,25 @@ impl PluginState {
         pairs
     }
 
+    /// Clears cached stitched-frame dedup signatures on wake/unlock so the host always receives
+    /// fresh `set_frame` PNGs even if the player state matches a frame emitted while locked.
+    /// Returns the active stitched pairs matching `device_key` (or all pairs if unspecified).
+    fn clear_stitched_sigs_for_wake(&mut self, device_key: Option<&str>) -> Vec<StitchedPairInfo> {
+        let target_dev = device_key.map(str::trim).filter(|s| !s.is_empty());
+        match target_dev {
+            Some(dk) => {
+                self.last_stitched_frame_sig.remove(dk);
+            }
+            None => {
+                self.last_stitched_frame_sig.clear();
+            }
+        }
+        self.all_active_stitched_pairs()
+            .into_iter()
+            .filter(|pair| target_dev.map(|dk| pair.device_key == dk).unwrap_or(true))
+            .collect()
+    }
+
     fn build_action_metas(&self) -> Vec<BridgeActionMeta> {
         // Ballista Plugin Standard: use crisp monochrome symbolic icons in the Actions sidebar
         // (Freedesktop `-symbolic` names or custom `*-symbolic.svg` files).
@@ -2416,11 +2435,26 @@ async fn main() {
                 }
             }
             "device_sleep" => {
-                // On wake/unlock, immediately probe/reconnect the Music Assistant WebSocket
-                // and pull a fresh player snapshot so Now Playing never stays stale after sleep.
+                // On wake/unlock, clear stitched-frame dedup signatures and force-re-emit active
+                // stitched pairs so hardware immediately receives fresh frames (even if an
+                // identical frame was emitted while screen-locked), and trigger a WebSocket
+                // resync for the latest server snapshot.
                 if cmd.sleeping == Some(false) {
-                    let client = state.lock().await.client.clone();
+                    let (client, pairs) = {
+                        let mut g = state.lock().await;
+                        let pairs = g.clear_stitched_sigs_for_wake(cmd.slot.as_deref());
+                        (g.client.clone(), pairs)
+                    };
                     client.trigger_ws_resync();
+                    if !pairs.is_empty() {
+                        let st = state.clone();
+                        let em = emitter.clone();
+                        tokio::spawn(async move {
+                            for pair in pairs {
+                                render_stitched_pair(st.clone(), &em, &pair, true).await;
+                            }
+                        });
+                    }
                 }
             }
             "shutdown" => {
@@ -3387,5 +3421,66 @@ mod tests {
         settled_in.volume_level = 64;
         apply_volume_echo_guard(&mut settled_in, Some(&mut op), after_guard);
         assert_eq!(settled_in.volume_level, 64);
+    }
+
+    #[test]
+    fn wake_clears_stitched_dedup_signatures_per_device_and_globally() {
+        let mut st = PluginState {
+            plugin_dir: PathBuf::from("."),
+            data_dir: PathBuf::from("."),
+            cache_dir: PathBuf::from("."),
+            client: MassClient::new(MassConfig::default(), PathBuf::from(".")),
+            slots: HashMap::new(),
+            players: Vec::new(),
+            playlists: Vec::new(),
+            playlist_track_counts: HashMap::new(),
+            playlist_track_fetches_in_flight: HashSet::new(),
+            dial_playlist_index: HashMap::new(),
+            dial_playlist_launched_until: HashMap::new(),
+            dial_player_index: HashMap::new(),
+            device_dial_counts: HashMap::new(),
+            stitch_vol_hud_until: HashMap::new(),
+            stitch_vol_hud_was_active: HashMap::new(),
+            stitch_last_track_skip: HashMap::new(),
+            last_stitched_frame_sig: HashMap::new(),
+            selected_player_id: None,
+            pending_volume_targets: HashMap::new(),
+            volume_workers_active: HashSet::new(),
+            ws_update_gen: Arc::new(AtomicU64::new(0)),
+            last_stalled_reconcile: None,
+            connection_status: String::new(),
+            login_status: String::new(),
+            draft_username: String::new(),
+            draft_password: String::new(),
+        };
+        st.device_dial_counts.insert("DECK_A".into(), 4);
+        st.device_dial_counts.insert("DECK_B".into(), 4);
+        for dev in ["DECK_A", "DECK_B"] {
+            for dial in ["dial_1", "dial_2"] {
+                st.slots.insert(
+                    format!("{dev}::{dial}"),
+                    SlotInstance {
+                        action_id: format!("{PLUGIN_ID}::NowPlayingAction"),
+                        settings: HashMap::new(),
+                    },
+                );
+            }
+            st.last_stitched_frame_sig
+                .insert(dev.into(), format!("sig-{dev}"));
+        }
+
+        // Scoped wake on DECK_A clears only DECK_A's dedup sig and returns only DECK_A's pair
+        let woke_a = st.clear_stitched_sigs_for_wake(Some("DECK_A"));
+        assert_eq!(woke_a.len(), 1);
+        assert_eq!(woke_a[0].device_key, "DECK_A");
+        assert!(!st.last_stitched_frame_sig.contains_key("DECK_A"));
+        assert!(st.last_stitched_frame_sig.contains_key("DECK_B"));
+
+        // Global wake (no device key) clears remaining signatures and returns both stitched pairs
+        st.last_stitched_frame_sig
+            .insert("DECK_A".into(), "sig-A2".into());
+        let woke_all = st.clear_stitched_sigs_for_wake(None);
+        assert_eq!(woke_all.len(), 2);
+        assert!(st.last_stitched_frame_sig.is_empty());
     }
 }
